@@ -100,7 +100,7 @@ class MicroClusterManualControlGUI(QMainWindow):
         left_layout.setSpacing(10)
         left_layout.addWidget(self.build_serial_ui())
         left_layout.addWidget(self.build_emergency_ui())
-        tabs = QTabWidget()
+        self.motion_tabs = tabs = QTabWidget()
         tabs.addTab(self.build_rotation_ui(), "旋转")
         movement = QWidget()
         movement_layout = QVBoxLayout(movement)
@@ -160,12 +160,13 @@ class MicroClusterManualControlGUI(QMainWindow):
 
     def build_emergency_ui(self):
         """急停按钮区，放在左侧靠上位置方便快速点击。"""
-        self.emergency_stop_button = QPushButton("急停 / EMERGENCY STOP")
+        self.emergency_stop_button = QPushButton("软件急停 / STOP")
         self.emergency_stop_button.setMinimumHeight(52)
         self.emergency_stop_button.setStyleSheet(
             "background-color: red; color: white; font-weight: bold; font-size: 16px;"
         )
-        self.emergency_stop_button.clicked.connect(self.emergency_stop)
+        self.emergency_stop_button.setToolTip("按下即锁定并请求六路归零。无法切断驱动电源")
+        self.emergency_stop_button.pressed.connect(self.emergency_stop)
         return self.emergency_stop_button
 
     def build_camera_ui(self):
@@ -440,6 +441,12 @@ class MicroClusterManualControlGUI(QMainWindow):
         layout = QVBoxLayout(group)
 
         status_layout = QGridLayout()
+        self.output_notice = QLabel("六路数值为主机指令，未测量线圈电流")
+        self.output_notice.setWordWrap(True)
+        self.reset_stop_button = QPushButton("解除软件锁定")
+        self.reset_stop_button.setToolTip("先排除驱动故障并独立确认安全。解除锁定不会启动输出")
+        self.reset_stop_button.clicked.connect(self.reset_stop)
+        self.reset_stop_button.hide()
         self.mode_status_label = QLabel("当前模式：停止 / Idle")
         self.direction_status_label = QLabel("方向：-")
         self.frequency_status_label = QLabel("频率：-")
@@ -466,6 +473,10 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.log_edit.setMinimumHeight(65)
 
         layout.addLayout(status_layout)
+        notice_layout = QHBoxLayout()
+        notice_layout.addWidget(self.output_notice, 1)
+        notice_layout.addWidget(self.reset_stop_button)
+        layout.addLayout(notice_layout)
         layout.addLayout(current_layout)
         layout.addWidget(self.verbose_command_log_checkbox)
         layout.addWidget(QLabel("输出日志"))
@@ -503,6 +514,9 @@ class MicroClusterManualControlGUI(QMainWindow):
             device = serial.Serial(port=port, baudrate=BAUD_RATE, timeout=0.1, write_timeout=0.05)
             self.controller.connect(device)
             self.last_error = None
+            if self.controller.status()[-1]:
+                self.refresh_output()
+                return
             self.serial_status_label.setText(f"已打开 {port}")
             self.log(f"串口已打开：{port}，{BAUD_RATE} baud，STM32 {FRAME_BYTES} 字节。无板端回执验证")
             self.refresh_output()
@@ -735,6 +749,9 @@ class MicroClusterManualControlGUI(QMainWindow):
             self.log(self.get_recording_motion_text())
 
     def start_motion(self, mode):
+        if self.controller.latched:
+            self.log("软件急停锁定中，启动已拒绝")
+            return
         self.motion_mode = mode
         self.sync_motion(start=True)
         self.refresh_output()
@@ -773,6 +790,11 @@ class MicroClusterManualControlGUI(QMainWindow):
     def emergency_stop(self):
         self.stop_all(force_immediate=True, event="emergency_stop")
 
+    def reset_stop(self):
+        if self.controller.reset_stop():
+            self.log("已解除软件锁定，未启动输出。实际电流需独立确认")
+        self.refresh_output()
+
     def refresh_output(self):
         if self.recording:
             try:
@@ -781,6 +803,22 @@ class MicroClusterManualControlGUI(QMainWindow):
                 self.log(f"日志写入失败，停止录像：{exc}")
                 self.stop_recording()
         mode, currents, rate, connected, error = self.controller.status()
+        latched = self.controller.latched
+        self.motion_tabs.setEnabled(not latched and not error)
+        self.reset_stop_button.setVisible(latched)
+        self.reset_stop_button.setEnabled(latched and not error)
+        if error:
+            notice = "输出未知，请独立断电。排除故障后再重连"
+        elif latched:
+            notice = "软件急停已锁定 · 未确认断流，请独立断电"
+        elif connected and mode == "idle":
+            notice = "主机已发零指令 · 无板端回执，未确认断流"
+        elif connected:
+            notice = "六路数值为主机指令，未测量线圈电流"
+        else:
+            notice = "串口未连接，仅显示预览。设备实际输出未知"
+        self.output_notice.setText(notice)
+        self.output_notice.setStyleSheet("color: #c32727; font-weight: bold" if latched or error else "")
         if self.motion_mode != mode:
             self.motion_mode = mode
             self.update_mode_display()
@@ -869,7 +907,9 @@ class MicroClusterManualControlGUI(QMainWindow):
             return f"a{self.pulse_coil_index} 点动"
         if self.motion_mode == "ramp_stop":
             return "缓停止"
-        return "停止"
+        if self.controller.latched:
+            return "软件锁定 · 电流未确认"
+        return "停止指令"
 
     def draw_recording_motion_overlay(self, frame, prefix=""):
         """在录像帧右下角绘制当前运动模式。"""
@@ -924,7 +964,7 @@ class MicroClusterManualControlGUI(QMainWindow):
             return
 
         mode_names = {
-            "idle": "停止 / Idle",
+            "idle": "主机空闲",
             "translate": "平动",
             "rotate": self.shape_combo.currentText().split()[0] + "旋转",
             "rotate_translate": self.shape_combo.currentText().split()[0] + "旋转 + 平动",

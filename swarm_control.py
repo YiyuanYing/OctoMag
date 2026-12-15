@@ -17,6 +17,11 @@ DEFAULT_LIMIT = 50
 MAX_DELTA = 9
 DEFAULT_PERIOD = 0.033
 FRAME_BYTES = 43
+# A single lost frame must not be the only opportunity to request zero.
+# Stop after a finite burst so an idle link can still time out at the board.
+STOP_FRAMES = 3
+STOP_INTERVAL = 0.033
+DRAIN_TIMEOUT = 0.050
 # Opposite coils, in the paper's CP1, CP2, CP3 order.
 COIL_PAIRS = ((0, 3), (2, 5), (4, 1))
 UNIT_GAINS = (1.0, 1.0, 1.0)
@@ -186,6 +191,7 @@ class Controller:
         self._lock = threading.Lock()
         self._active = threading.Event()
         self._closed = False
+        self._latched = False
         self._port = None
         self._error = None
         self._motion = Motion()
@@ -199,11 +205,25 @@ class Controller:
         with self._lock:
             return self._motion.mode, self._last, self._rate, self._port is not None, self._error
 
-    def _event(self, event):
+    @property
+    def latched(self):
+        with self._lock:
+            return self._latched
+
+    def reset_stop(self):
+        """Clear only the host interlock. Never start a motion or clear an I/O fault."""
+        with self._lock:
+            if self._closed or self._error or self._motion.mode != "idle" or not self._latched:
+                return False
+            self._latched = False
+            self._event("stop_reset")
+            return True
+
+    def _event(self, event, *, error=None):
         # Only enqueue immutable snapshots while holding the controller lock.
         if self._recorder is not None:
             self._recorder.capture(event, self._motion, self._last, self._rate,
-                                   self._port is not None, self._error)
+                                   self._port is not None, error or self._error)
 
     def begin_recording(self, recorder):
         with self._lock:
@@ -227,7 +247,10 @@ class Controller:
             self._port = port
             self._error = None
             self._event("connect")
-            self._write(ZERO)
+            try:
+                self._write(ZERO)
+            except Exception as exc:
+                self._stop(fault=str(exc) or type(exc).__name__)
 
     def disconnect(self):
         with self._lock:
@@ -245,7 +268,7 @@ class Controller:
 
     def set_motion(self, m, *, start=False, event="settings"):
         with self._lock:
-            if self._closed or self._error:
+            if self._closed or self._error or self._latched:
                 return
             # Keep telemetry identical to wire values even for non-GUI callers.
             m = replace(m, maximum=max(0, min(m.maximum, CMD_MAX)),
@@ -275,6 +298,9 @@ class Controller:
 
     def stop(self, *, immediate=True, event="stop"):
         with self._lock:
+            if event == "emergency_stop":
+                self._latched = True
+                immediate = True
             m = self._motion
             self._event(event)
             if not immediate and m.mode not in ("idle", "ramp_stop") and m.ramp_down > 0:
@@ -285,26 +311,58 @@ class Controller:
             else:
                 self._stop()
 
-    def _stop(self):
-        self._motion = replace(self._motion, mode="idle")
+    def _stop(self, *, fault=None):
+        """Called with the writer lock held. No pending motion survives this point."""
         self._active.clear()
+        self._motion = replace(self._motion, mode="idle")
         self._rate = 0.0
-        self._write(ZERO)
+        if fault:
+            self._latched = True
+            self._event("serial_error", error=fault)
+        if self._port is None:
+            if not fault and not self._error:
+                self._write(ZERO)  # offline preview only
+        else:
+            # First frame immediately, then separated retries even on a short
+            # write. Do not purge a partially transmitted 43-byte command.
+            for attempt in range(STOP_FRAMES):
+                if attempt:
+                    time.sleep(STOP_INTERVAL)
+                try:
+                    self._write(ZERO)
+                except Exception as exc:
+                    self._latched = True
+                    fault = fault or str(exc) or type(exc).__name__
+                    self._event("zero_write_error", error=str(exc) or type(exc).__name__)
+            try:
+                # pySerial.flush() on Windows can wait indefinitely. An empty
+                # host queue is still NOT a board acknowledgement.
+                deadline = time.perf_counter() + DRAIN_TIMEOUT
+                while self._port.out_waiting:
+                    if time.perf_counter() >= deadline:
+                        raise TimeoutError("归零时主机发送队列未排空")
+                    time.sleep(0.001)
+            except Exception as exc:
+                fault = fault or str(exc) or type(exc).__name__
+                self._event("zero_drain_error", error=str(exc) or type(exc).__name__)
+        if fault:
+            self._latched = True
+            self._error = f"控制故障：{fault}。输出未知，请独立断电"
+            self._event("stop_fault")
+            self._disconnect()
+        elif self._port is not None:
+            self._event("zero_sent_unconfirmed")
 
     def _write(self, currents):
         if self._port is not None:
+            if any(currents):
+                if self._latched:
+                    raise RuntimeError("急停锁定，禁止非零指令")
+                if self._port.out_waiting > FRAME_BYTES:
+                    raise IOError("主机串口发送积压")
             frame = encode(currents)
-            try:
-                if self._port.write(frame) != len(frame):
-                    raise IOError("串口写入不完整")
-            except Exception as exc:
-                self._error = f"写入失败：{exc}。无法确认归零，请检查驱动器"
-                self._disconnect()
-                self._active.clear()
-                self._event("serial_error")
-                self._motion = replace(self._motion, mode="idle")
-                self._rate = 0.0
-                return
+            if self._port.write(frame) != len(frame):
+                raise IOError("串口写入不完整")
         self._last = currents
         self._event("command" if self._port is not None else "preview")
 
@@ -314,7 +372,8 @@ class Controller:
         if m.mode == "ramp_stop":
             if elapsed >= m.ramp_down:
                 self._stop()
-                self._event("ramp_done")
+                if not self._error:
+                    self._event("ramp_done")
                 return
             currents = tuple(max(-m.maximum, min(m.maximum, round(v * (1 - elapsed / m.ramp_down))))
                              for v in self._ramp_from)
@@ -348,10 +407,7 @@ class Controller:
                     try:
                         self._tick(time.perf_counter())
                     except Exception as exc:
-                        self._error = f"控制异常：{exc}"
-                        self._event("control_error")
-                        self._stop()
-                        self._disconnect()
+                        self._stop(fault=str(exc) or type(exc).__name__)
                 # Absolute deadlines avoid accumulating write time. Skip missed
                 # slots instead of queuing stale waveforms after a slow write.
                 deadline += period

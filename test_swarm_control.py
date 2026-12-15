@@ -14,7 +14,7 @@ import cv2
 import numpy as np
 from PySide6.QtWidgets import QApplication
 from micro_swarm_manual_control_gui import MicroClusterManualControlGUI
-from swarm_control import (CENTER_MT_PER_A, Motion, ZERO, encode,
+from swarm_control import (CENTER_MT_PER_A, Motion, STOP_FRAMES, ZERO, encode,
                            limit_step, rotation_vector, target_currents)
 
 
@@ -23,6 +23,7 @@ class FakePort:
         self.frames = []
         self.closed = False
         self.short_write = False
+        self.out_waiting = 0
 
     def write(self, frame):
         if self.closed:
@@ -214,11 +215,134 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual(self.port.frames[1], b"a0:+00,a1:+00,a2:+00,a3:+09,a4:+00,a5:+00\r\n")
         w.emergency_stop()
         self.assertEqual(self.port.frames[-1], zero)
+        self.assertTrue(w.controller.latched)
+        w.reset_stop_button.click()
         w.set_rotate("CCW")
         self.wait_for(lambda: self.port.frames[-1] != zero)
         w.disconnect_serial()
         self.assertEqual(self.port.frames[-1], zero)
         self.assertTrue(all(len(frame) == 43 for frame in self.port.frames))
+
+    def test_emergency_latches_on_press_and_cannot_restart_by_reconnect(self):
+        w = self.w
+        w.ramp_enable_checkbox.setChecked(True)
+        w.ramp_start_time_spin.setValue(0)
+        w.ramp_stop_time_spin.setValue(10)
+        w.set_rotate("CW")
+        self.wait_for(lambda: self.port.frames[-1] != encode(ZERO))
+        w.stop_all()
+        self.assertEqual(w.controller.status()[0], "ramp_stop")
+        w.emergency_stop_button.pressed.emit()
+        self.assertTrue(w.controller.latched)
+        self.assertFalse(w.motion_tabs.isEnabled())
+        self.assertIn("未确认", w.output_notice.text())
+        self.assertEqual(w.controller.status()[0], "idle")
+        self.assertEqual(self.port.frames[-STOP_FRAMES:], [encode(ZERO)] * STOP_FRAMES)
+        n = len(self.port.frames)
+        w.controller.set_motion(Motion(mode="rotate"), start=True)
+        w.set_translate(90)
+        w.start_pulse(1)
+        w.set_rotate_translate(0)
+        w.set_rotate("CW")
+        time.sleep(0.06)
+        self.assertEqual(len(self.port.frames), n)
+        w.disconnect_serial()
+        other = FakePort()
+        with patch("serial.Serial", return_value=other):
+            w.connect_serial()
+        self.assertTrue(w.controller.latched)
+        w.set_rotate("CW")
+        self.assertEqual(other.frames, [encode(ZERO)])
+        w.reset_stop_button.click()
+        self.assertTrue(w.motion_tabs.isEnabled())
+        self.assertEqual(w.controller.status()[0], "idle")
+        self.assertEqual(other.frames, [encode(ZERO)])
+
+    def test_stop_retries_after_unreported_lost_zero_at_200_hz(self):
+        w = self.w
+        w.rate_combo.setCurrentIndex(w.rate_combo.findText("200 Hz"))
+        w.frequency_spin.setValue(2.5)
+        w.rotation_amplitude_spin.setValue(99)
+        delivered = []
+        dropped = []
+        def receive(frame):
+            if frame == encode(ZERO) and not dropped:
+                dropped.append(frame)
+            else:
+                delivered.append(frame)
+            return len(frame)
+        self.port.write = receive
+        w.set_rotate("CCW")
+        self.wait_for(lambda: len(delivered) >= 10)
+        w.stop_all()
+        self.assertFalse(w.controller.latched)
+        self.assertEqual(len(dropped), 1)
+        self.assertEqual(delivered[-(STOP_FRAMES-1):], [encode(ZERO)] * (STOP_FRAMES-1))
+        self.assertIn("未确认", w.output_notice.text())
+        n = len(delivered)
+        time.sleep(0.08)
+        self.assertEqual(len(delivered), n)
+
+    def test_ignored_zero_commands_cannot_be_reported_as_verified(self):
+        # Host write succeeds, but simulated board holds its last nonzero frame.
+        held = []
+        def ignore_zero(frame):
+            if frame != encode(ZERO):
+                held.append(frame)
+            return len(frame)
+        self.port.write = ignore_zero
+        self.w.set_rotate("CW")
+        self.wait_for(lambda: bool(held))
+        self.w.emergency_stop()
+        self.assertNotEqual(held[-1], encode(ZERO))
+        self.assertEqual(self.w.controller.status()[1], ZERO)
+        self.assertIn("未确认断流", self.w.output_notice.text())
+        self.assertTrue(self.w.controller.latched)
+
+    def test_timeout_while_moving_tries_zero_before_close(self):
+        writes = []
+        def timeout(frame):
+            self.assertFalse(self.port.closed)
+            writes.append(frame)
+            if frame != encode(ZERO):
+                raise TimeoutError("write timed out")
+            return len(frame)
+        self.port.write = timeout
+        self.w.start_pulse(2)
+        self.wait_for(lambda: self.port.closed)
+        self.assertNotEqual(writes[0], encode(ZERO))
+        self.assertEqual(writes[1:], [encode(ZERO)] * STOP_FRAMES)
+        self.assertTrue(self.w.controller.latched)
+        self.assertIn("timed out", self.w.controller.status()[-1])
+
+    def test_zero_short_write_retries_and_keeps_fault(self):
+        w = self.w
+        w.set_rotate("CW")
+        self.wait_for(lambda: self.port.frames[-1] != encode(ZERO))
+        write = self.port.write
+        zeros = []
+        def partial(frame):
+            result = write(frame)
+            if frame == encode(ZERO):
+                zeros.append(frame)
+                if len(zeros) == 1:
+                    return 4
+            return result
+        self.port.write = partial
+        w.emergency_stop()
+        self.assertEqual(len(zeros), STOP_FRAMES)
+        self.assertTrue(self.port.closed)
+        self.assertIn("未知", w.output_notice.text())
+        self.assertTrue(w.controller.latched)
+        self.assertFalse(w.controller.reset_stop())
+
+    def test_stuck_queue_gives_bounded_fault_and_zero_only(self):
+        self.port.out_waiting = 100
+        self.w.set_rotate("CW")
+        self.wait_for(lambda: self.port.closed)
+        self.assertEqual(self.port.frames, [encode(ZERO)] * (STOP_FRAMES + 1))
+        self.assertTrue(self.w.controller.latched)
+        self.assertIn("积压", self.w.controller.status()[-1])
 
     def test_gui_blocked_and_live_ellipse(self):
         w = self.w
@@ -282,6 +406,7 @@ class InterfaceTests(unittest.TestCase):
                 w.update_camera_frame()
                 w.emergency_stop()
                 self.assertEqual(self.port.frames[-1], encode(ZERO))
+                w.reset_stop()
         w.stop_recording()
         with path.with_suffix(".csv").open(encoding="utf-8-sig") as f:
             rows = [r for r in csv.DictReader(f) if r["kind"] == "command" and r["mode"] != "idle"]
@@ -314,7 +439,7 @@ class InterfaceTests(unittest.TestCase):
         self.wait_for(lambda: self.port.frames[-1] != encode(ZERO))
         w.disconnect_serial()
         self.assertTrue(self.port.closed)
-        self.assertEqual(self.port.frames[-1], encode(ZERO))
+        self.assertEqual(self.port.frames[-STOP_FRAMES:], [encode(ZERO)] * STOP_FRAMES)
         new = FakePort()
         with patch("serial.Serial", return_value=new):
             w.connect_serial()
@@ -324,7 +449,7 @@ class InterfaceTests(unittest.TestCase):
         self.wait_for(lambda: new.frames[-1] != encode(ZERO))
         w.close()
         self.assertTrue(new.closed)
-        self.assertEqual(new.frames[-1], encode(ZERO))
+        self.assertEqual(new.frames[-STOP_FRAMES:], [encode(ZERO)] * STOP_FRAMES)
 
     def test_short_write_halts_output(self):
         self.port.short_write = True
@@ -333,6 +458,8 @@ class InterfaceTests(unittest.TestCase):
         self.w.refresh_output()
         self.assertEqual(self.w.motion_mode, "idle")
         self.assertIn("未知", self.w.rate_label.text())
+        self.assertEqual(self.port.frames[-STOP_FRAMES:], [encode(ZERO)] * STOP_FRAMES)
+        self.assertTrue(self.w.controller.latched)
         self.w.set_rotate("CCW")
         self.assertEqual(self.w.motion_mode, "idle")
 
@@ -380,6 +507,11 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual(events[0], "record_start")
         self.assertEqual(events[-1], "record_stop")
         self.assertIn("emergency_stop", events)
+        self.assertIn("zero_sent_unconfirmed", events)
+        tail = rows[events.index("emergency_stop")+1:]
+        after = [r for r in tail if r["event"] == "command"]
+        self.assertEqual(len(after), STOP_FRAMES)
+        self.assertTrue(all(int(r[f"a{i}"]) == 0 for r in after for i in range(6)))
         self.assertEqual(events.count("reset_gains"), 1)
         self.assertEqual(events.count("gain_change"), 2)
         self.assertEqual(events.count("shape_change"), 3)
