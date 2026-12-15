@@ -1,12 +1,13 @@
+from datetime import datetime
+from pathlib import Path
 import sys
 import time
-import math
 
 import cv2
 import numpy as np
 import serial
 import serial.tools.list_ports
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -20,10 +21,16 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QPushButton,
     QSpinBox,
+    QSizePolicy,
     QTextEdit,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
+
+
+from recording_log import RecordingLog, VIDEO_FPS
+from swarm_control import BAUD_RATE, COIL_PAIRS, UNIT_GAINS, Controller, Motion, encode
 
 
 class MicroClusterManualControlGUI(QMainWindow):
@@ -33,23 +40,8 @@ class MicroClusterManualControlGUI(QMainWindow):
         super().__init__()
         self.setWindowTitle("梯度线圈仪控制-微纳集群")
 
-        # Top-view geometry: a0-a5 map to physical coils 1-6.
-        # Physical order clockwise from +Y is 6, 5, 4, 3, 2, 1.
-        self.coil_angles_deg = [150, 210, 270, 330, 30, 90]
-        self.coil_dirs = [
-            (math.cos(math.radians(theta)), math.sin(math.radians(theta)))
-            for theta in self.coil_angles_deg
-        ]
-        # Keep command channel order aligned with magnetic_path_control_*.py:
-        # logical a0-a5 are sent directly as serial a0-a5.
-        self.command_channel_to_logical_coil = [0, 1, 2, 3, 4, 5]
-        # Standalone translation keeps the original upper-layer three-coil behavior.
-        self.translation_motion_coils = [0, 2, 4]
-        # Rotation uses all six coils to synthesize the rotating planar field.
-        self.rotation_motion_coils = [0, 1, 2, 3, 4, 5]
-
-        # 串口与摄像头资源。
-        self.ser = None
+        self.controller = Controller()
+        self.last_error = None
         self.cap = None
 
         # 控制状态。
@@ -58,21 +50,13 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.translation_angle_deg = 0
         self.rotate_translate_angle_deg = 0
         self.pulse_coil_index = 0
-        self.last_currents = [0, 0, 0, 0, 0, 0]
-        self.idle_zero_sent = True
-        self.motion_start_time = time.time()
-        self.ramp_stop_start_time = None
-        self.ramp_stop_start_currents = [0, 0, 0, 0, 0, 0]
-
-        # 默认安全参数。
-        self.max_current = 90
-        self.max_delta = 10
 
         # 摄像头截图与录像状态。
         self.latest_frame = None
         self.recording = False
         self.video_writer = None
         self.video_filename = None
+        self.video_log = None
 
         # 串口实时命令日志节流。
         self.last_command_log_time = 0.0
@@ -81,13 +65,21 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.log_lines = []
 
         self.build_ui()
-        self.update_mode_display()
+        self.resize(1160, 860)
         self.refresh_ports()
 
-        # 线圈控制与摄像头刷新使用相互独立的定时器。
-        self.control_timer = QTimer(self)
-        self.control_timer.timeout.connect(self.control_loop)
-        self.control_timer.start(30)
+        # Widgets are read only on the GUI thread. The worker receives immutable snapshots.
+        for spin in self.findChildren(QSpinBox) + self.findChildren(QDoubleSpinBox):
+            if spin is not self.camera_index_spin:
+                spin.valueChanged.connect(self.sync_motion)
+        self.ramp_enable_checkbox.toggled.connect(self.sync_motion)
+        self.rate_combo.currentIndexChanged.connect(self.sync_motion)
+        self.shape_combo.currentIndexChanged.connect(self.sync_motion)
+        self.shape_combo.currentIndexChanged.connect(self.log_shape_change)
+        self.sync_motion()
+        self.monitor_timer = QTimer(self)
+        self.monitor_timer.timeout.connect(self.refresh_output)
+        self.monitor_timer.start(50)
 
         self.camera_timer = QTimer(self)
         self.camera_timer.timeout.connect(self.update_camera_frame)
@@ -104,16 +96,22 @@ class MicroClusterManualControlGUI(QMainWindow):
         left_layout.setSpacing(10)
         left_layout.addWidget(self.build_serial_ui())
         left_layout.addWidget(self.build_emergency_ui())
-        left_layout.addWidget(self.build_translation_ui())
-        left_layout.addWidget(self.build_rotation_ui())
+        tabs = QTabWidget()
+        tabs.addTab(self.build_rotation_ui(), "旋转")
+        movement = QWidget()
+        movement_layout = QVBoxLayout(movement)
+        movement_layout.addWidget(self.build_translation_ui())
+        movement_layout.addWidget(self.build_combined_ui())
+        movement_layout.addStretch()
+        tabs.addTab(movement, "平动与组合")
+        tabs.addTab(self.build_pulse_ui(), "点动")
+        left_layout.addWidget(tabs)
         left_layout.addWidget(self.build_smooth_ui())
-        left_layout.addWidget(self.build_combined_ui())
-        left_layout.addWidget(self.build_pulse_ui())
         left_layout.addStretch(1)
 
         right_layout = QVBoxLayout()
         right_layout.setSpacing(10)
-        right_layout.addWidget(self.build_camera_ui())
+        right_layout.addWidget(self.build_camera_ui(), 3)
         right_layout.addWidget(self.build_monitor_ui(), 1)
 
         main_layout.addLayout(left_layout, 0)
@@ -144,6 +142,14 @@ class MicroClusterManualControlGUI(QMainWindow):
         layout.addWidget(connect_button, 1, 0)
         layout.addWidget(disconnect_button, 1, 1)
         layout.addWidget(self.serial_status_label, 1, 2)
+        self.rate_combo = QComboBox()
+        for label, period in [("200 Hz", 0.005), ("100 Hz", 0.01), ("33.3 Hz", 0.03)]:
+            self.rate_combo.addItem(label, period)
+        self.rate_label = QLabel("仅预览")
+        self.rate_label.setToolTip("最近约 1 秒成功写入主机串口的帧率，不代表下位机执行频率")
+        layout.addWidget(QLabel("发送目标"), 2, 0)
+        layout.addWidget(self.rate_combo, 2, 1)
+        layout.addWidget(self.rate_label, 2, 2)
 
         return group
 
@@ -163,7 +169,9 @@ class MicroClusterManualControlGUI(QMainWindow):
         layout = QVBoxLayout(group)
 
         self.camera_label = QLabel()
-        self.camera_label.setFixedSize(720, 540)
+        self.camera_label.setMinimumSize(480, 220)
+        self.camera_label.setMaximumSize(720, 540)
+        self.camera_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.camera_label.setAlignment(Qt.AlignCenter)
         self.camera_label.setText("相机未打开")
         self.camera_label.setStyleSheet("background-color: black; color: white; border: 1px solid gray;")
@@ -196,7 +204,11 @@ class MicroClusterManualControlGUI(QMainWindow):
         record_controls.addWidget(start_record_button)
         record_controls.addWidget(stop_record_button)
 
-        layout.addWidget(self.camera_label, alignment=Qt.AlignHCenter)
+        preview = QHBoxLayout()
+        preview.addStretch()
+        preview.addWidget(self.camera_label, 1)
+        preview.addStretch()
+        layout.addLayout(preview, 1)
         layout.addLayout(controls)
         layout.addLayout(record_controls)
         layout.addWidget(self.camera_status_label)
@@ -253,7 +265,6 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.frequency_spin.setSingleStep(0.1)
         self.frequency_spin.setValue(1.0)
         self.frequency_spin.setSuffix(" Hz")
-        self.frequency_spin.valueChanged.connect(self.update_mode_display)
 
         self.rotation_amplitude_spin = QSpinBox()
         self.rotation_amplitude_spin.setRange(0, 999)
@@ -262,31 +273,79 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.bias_current_spin = QSpinBox()
         self.bias_current_spin.setRange(0, 999)
         self.bias_current_spin.setValue(5)
-        self.bias_current_spin.valueChanged.connect(self.update_safety_limits)
 
         self.max_current_spin = QSpinBox()
         self.max_current_spin.setRange(0, 999)
         self.max_current_spin.setValue(90)
-        self.max_current_spin.valueChanged.connect(self.update_safety_limits)
 
         self.max_delta_spin = QSpinBox()
         self.max_delta_spin.setRange(1, 999)
         self.max_delta_spin.setValue(10)
-        self.max_delta_spin.valueChanged.connect(self.update_safety_limits)
+        self.max_delta_spin.setToolTip("每个发送周期允许的最大指令变化量。提高发送频率会加快允许的爬升速率")
 
         layout.addWidget(cw_button, 0, 0)
         layout.addWidget(ccw_button, 0, 1)
         layout.addWidget(stop_button, 0, 2)
         layout.addWidget(QLabel("频率"), 1, 0)
         layout.addWidget(self.frequency_spin, 1, 1, 1, 2)
-        layout.addWidget(QLabel("旋转幅值"), 2, 0)
+        self.amplitude_label = QLabel("长轴幅值")
+        layout.addWidget(self.amplitude_label, 2, 0)
         layout.addWidget(self.rotation_amplitude_spin, 2, 1, 1, 2)
         layout.addWidget(QLabel("偏置电流"), 3, 0)
         layout.addWidget(self.bias_current_spin, 3, 1, 1, 2)
         layout.addWidget(QLabel("最大电流"), 4, 0)
         layout.addWidget(self.max_current_spin, 4, 1, 1, 2)
-        layout.addWidget(QLabel("max_delta"), 5, 0)
+        layout.addWidget(QLabel("每帧最大变化"), 5, 0)
         layout.addWidget(self.max_delta_spin, 5, 1, 1, 2)
+
+        self.shape_combo = QComboBox()
+        self.shape_combo.addItem("圆形", "circle")
+        self.shape_combo.addItem("椭圆形", "ellipse")
+        self.shape_combo.addItem("HeRMF · 三对增益", "HeRMF")
+        self.ratio_spin = QDoubleSpinBox()
+        self.ratio_spin.setRange(0.10, 1.00)
+        self.ratio_spin.setSingleStep(0.05)
+        self.ratio_spin.setValue(0.70)
+        self.ratio_spin.setToolTip("作用于旋转场指令，1.00 为圆形。集群外形需实测")
+        self.axis_spin = QDoubleSpinBox()
+        self.axis_spin.setRange(0, 180)
+        self.axis_spin.setDecimals(1)
+        self.axis_spin.setSingleStep(5)
+        self.axis_spin.setSuffix("°")
+        self.axis_spin.setToolTip("0° 沿 +X，90° 沿 +Y。长轴每 180° 重复")
+        layout.addWidget(QLabel("旋转模式"), 6, 0)
+        layout.addWidget(self.shape_combo, 6, 1, 1, 2)
+        self.ellipse_panel = QWidget()
+        ellipse = QGridLayout(self.ellipse_panel)
+        ellipse.setContentsMargins(0, 0, 0, 0)
+        ellipse.addWidget(QLabel("短轴 / 长轴"), 0, 0)
+        ellipse.addWidget(self.ratio_spin, 0, 1)
+        ellipse.addWidget(QLabel("长轴方向"), 1, 0)
+        ellipse.addWidget(self.axis_spin, 1, 1)
+        layout.addWidget(self.ellipse_panel, 7, 0, 1, 3)
+
+        self.gain_panel = QWidget()
+        gains = QGridLayout(self.gain_panel)
+        gains.setContentsMargins(0, 0, 0, 0)
+        self.gain_spins = []
+        for i, (a, b) in enumerate(COIL_PAIRS):
+            spin = QDoubleSpinBox()
+            spin.setDecimals(3)
+            spin.setRange(0.0, 3.0)
+            spin.setValue(1.0)
+            spin.setSingleStep(0.05)
+            spin.setKeyboardTracking(False)
+            spin.setToolTip("只调交流幅值。0 倍仍保留直流中心，停止输出请按停止或急停")
+            self.gain_spins.append(spin)
+            gains.addWidget(QLabel(f"CP{i+1}  a{a}/a{b}"), 0, i)
+            gains.addWidget(spin, 1, i)
+        self.reset_gains_button = QPushButton("恢复等幅")
+        self.reset_gains_button.clicked.connect(self.reset_gains)
+        self.gain_note = QLabel()
+        self.gain_note.setToolTip("按指令上下限对每对线圈单独限幅，每帧变化限制仍会影响输出")
+        gains.addWidget(self.reset_gains_button, 2, 0)
+        gains.addWidget(self.gain_note, 2, 1, 1, 2)
+        layout.addWidget(self.gain_panel, 8, 0, 1, 3)
 
         return group
 
@@ -296,7 +355,6 @@ class MicroClusterManualControlGUI(QMainWindow):
         layout = QGridLayout(group)
 
         self.ramp_enable_checkbox = QCheckBox("启用缓启动/缓停止")
-        self.ramp_enable_checkbox.stateChanged.connect(self.update_mode_display)
 
         self.ramp_start_time_spin = QDoubleSpinBox()
         self.ramp_start_time_spin.setRange(0.0, 10.0)
@@ -304,7 +362,6 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.ramp_start_time_spin.setSingleStep(0.1)
         self.ramp_start_time_spin.setValue(1.0)
         self.ramp_start_time_spin.setSuffix(" s")
-        self.ramp_start_time_spin.valueChanged.connect(self.update_mode_display)
 
         self.ramp_stop_time_spin = QDoubleSpinBox()
         self.ramp_stop_time_spin.setRange(0.0, 10.0)
@@ -312,7 +369,6 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.ramp_stop_time_spin.setSingleStep(0.1)
         self.ramp_stop_time_spin.setValue(0.5)
         self.ramp_stop_time_spin.setSuffix(" s")
-        self.ramp_stop_time_spin.valueChanged.connect(self.update_mode_display)
 
         layout.addWidget(self.ramp_enable_checkbox, 0, 0, 1, 2)
         layout.addWidget(QLabel("缓启动时间"), 1, 0)
@@ -399,7 +455,7 @@ class MicroClusterManualControlGUI(QMainWindow):
 
         self.log_edit = QTextEdit()
         self.log_edit.setReadOnly(True)
-        self.log_edit.setMinimumHeight(220)
+        self.log_edit.setMinimumHeight(65)
 
         layout.addLayout(status_layout)
         layout.addLayout(current_layout)
@@ -429,34 +485,23 @@ class MicroClusterManualControlGUI(QMainWindow):
             self.log(f"刷新串口失败：{exc}")
 
     def connect_serial(self):
-        """连接串口，失败时仅写日志。"""
+        """重新连接前先停止，连接后保持零输出。"""
         port = self.port_combo.currentText().strip() or "COM7"
+        self.disconnect_serial()
         try:
-            if self.ser and self.ser.is_open:
-                self.ser.close()
-
-            self.ser = serial.Serial(port=port, baudrate=115200, timeout=0.1)
+            device = serial.Serial(port=port, baudrate=BAUD_RATE, timeout=0.1, write_timeout=0.05)
+            self.controller.connect(device)
+            self.last_error = None
             self.serial_status_label.setText(f"已连接 {port}")
-            self.log(f"串口已连接：{port}, baudrate=115200")
+            self.log(f"串口已打开：{port}，{BAUD_RATE} baud")
+            self.refresh_output()
         except Exception as exc:
-            self.ser = None
-            self.serial_status_label.setText("未连接")
             self.log(f"串口连接失败：{port}, {exc}")
 
     def disconnect_serial(self):
-        """断开串口。"""
-        try:
-            if self.ser and self.ser.is_open:
-                self.last_currents = [0, 0, 0, 0, 0, 0]
-                self.send_currents([0, 0, 0, 0, 0, 0])
-            if self.ser and self.ser.is_open:
-                self.ser.close()
-            self.log("串口已断开")
-        except Exception as exc:
-            self.log(f"断开串口失败：{exc}")
-        finally:
-            self.ser = None
-            self.serial_status_label.setText("未连接")
+        self.controller.disconnect()
+        self.serial_status_label.setText("未连接")
+        self.refresh_output()
 
     def open_camera(self):
         """打开摄像头，失败时仅写日志。"""
@@ -509,9 +554,25 @@ class MicroClusterManualControlGUI(QMainWindow):
             if not ret:
                 return
 
+            if self.recording:
+                try:
+                    if frame.shape[:2] != self.recording_size:
+                        raise ValueError("相机分辨率已改变")
+                    motion, error = self.controller.video_frame()
+                    if motion.mode != self.motion_mode:
+                        self.motion_mode = motion.mode
+                        self.update_mode_display()
+                    prefix = f"#{self.video_log.frame_index}  "
+                    if error:
+                        prefix += "串口故障  "
+                    elif motion.mode == "rotate" and motion.shape == "HeRMF":
+                        if motion.effective_gains() != motion.gains:
+                            prefix += "限幅  "
+                    self.video_writer.write(self.draw_recording_motion_overlay(frame, prefix))
+                except Exception as exc:
+                    self.log(f"写入录像失败：{exc}")
+                    self.stop_recording()
             self.latest_frame = frame.copy()
-            if self.recording and self.video_writer:
-                self.video_writer.write(self.draw_recording_motion_overlay(frame))
 
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             h, w, ch = rgb.shape
@@ -545,409 +606,177 @@ class MicroClusterManualControlGUI(QMainWindow):
             self.log(f"保存截图异常：{exc}")
 
     def start_recording(self):
-        """开始保存摄像头录像。"""
+        """Open a matched AVI/CSV pair before accepting any frames."""
+        if self.recording:
+            self.log(f"录像已在进行：{self.video_filename}")
+            return
+        if not self.cap or not self.cap.isOpened():
+            self.log("开始录像失败：相机未打开")
+            return
         try:
-            if not self.cap or not self.cap.isOpened():
-                self.log("开始录像失败：相机未打开")
-                return
-            if self.recording:
-                self.log(f"录像已在进行：{self.video_filename}")
-                return
-
             if self.latest_frame is None:
                 ret, frame = self.cap.read()
                 if not ret:
-                    self.log("开始录像失败：没有可用画面")
-                    return
+                    raise RuntimeError("没有可用画面")
                 self.latest_frame = frame.copy()
 
-            height, width = self.latest_frame.shape[:2]
-            filename = f"video_{time.strftime('%Y%m%d_%H%M%S')}.avi"
-            fourcc = cv2.VideoWriter_fourcc(*"XVID")
-            writer = cv2.VideoWriter(filename, fourcc, 30.0, (width, height))
-            if not writer.isOpened():
-                writer.release()
-                self.log(f"开始录像失败：{filename}")
-                return
-
-            self.video_writer = writer
-            self.video_filename = filename
+            self.recording_size = self.latest_frame.shape[:2]
+            height, width = self.recording_size
+            filename = Path(datetime.now().strftime("video_%Y%m%d_%H%M%S_%f.avi")).resolve()
+            if filename.exists():
+                raise FileExistsError(filename)
+            self.video_log = RecordingLog(filename.with_suffix(".csv"))
+            self.video_filename = str(filename)
+            self.video_writer = cv2.VideoWriter(
+                str(filename), cv2.VideoWriter_fourcc(*"XVID"), VIDEO_FPS, (width, height)
+            )
+            if not self.video_writer.isOpened():
+                raise RuntimeError("无法打开视频文件")
+            self.controller.begin_recording(self.video_log)
             self.recording = True
-            self.log(f"开始录像：{filename}")
+            self.log(f"录像与操作日志：{filename} / {self.video_log.path.name}")
             self.update_mode_display()
         except Exception as exc:
-            self.recording = False
-            self.video_writer = None
-            self.video_filename = None
-            self.log(f"开始录像异常：{exc}")
-            self.update_mode_display()
+            self.stop_recording()
+            self.log(f"开始录像失败：{exc}")
 
     def stop_recording(self):
-        """停止录像并释放 VideoWriter。"""
-        try:
-            filename = self.video_filename
-            if self.video_writer:
-                self.video_writer.release()
-            self.video_writer = None
-            self.video_filename = None
-            was_recording = self.recording
-            self.recording = False
-            if was_recording:
-                self.log(f"停止录像：{filename}")
-            self.update_mode_display()
-        except Exception as exc:
-            self.recording = False
-            self.video_writer = None
-            self.video_filename = None
-            self.log(f"停止录像异常：{exc}")
-            self.update_mode_display()
+        """Detach the log before draining the last batch and closing both files."""
+        if self.recording:
+            self.controller.end_recording()
+        self.recording = False
+        writer, log = self.video_writer, self.video_log
+        self.video_writer = self.video_log = self.video_filename = None
+        if writer is not None:
+            try:
+                writer.release()
+            except Exception as exc:
+                self.log(f"录像关闭失败：{exc}")
+        if log is not None:
+            try:
+                log.close()
+                self.log(f"日志已关闭：{log.path.name}，视频帧数 {log.frame_index + 1}")
+            except Exception as exc:
+                self.log(f"录像日志不完整：{exc}")
+        self.update_mode_display()
+
+    def reset_gains(self):
+        # Publish only the final triple, even while the field is rotating.
+        for spin in self.gain_spins:
+            with QSignalBlocker(spin):
+                spin.setValue(1.0)
+        self.sync_motion(event="reset_gains")
+
+    def sync_motion(self, *args, start=False, event="settings"):
+        shape = self.shape_combo.currentData()
+        ellipse = shape == "ellipse"
+        hermf = shape == "HeRMF"
+        self.ellipse_panel.setVisible(not hermf)
+        self.gain_panel.setVisible(hermf)
+        self.ratio_spin.setEnabled(ellipse)
+        self.axis_spin.setEnabled(ellipse)
+        self.amplitude_label.setText("基础幅值" if hermf else "长轴幅值")
+        smooth = self.is_ramp_enabled()
+        motion = Motion(
+            shape=shape,
+            gains=tuple(s.value() for s in self.gain_spins) if hermf else UNIT_GAINS,
+            mode=self.motion_mode, frequency=self.frequency_spin.value(),
+            clockwise=self.rotate_direction == "CW",
+            amplitude=self.rotation_amplitude_spin.value(), bias=self.bias_current_spin.value(),
+            ratio=self.ratio_spin.value() if ellipse else 1.0,
+            axis=self.axis_spin.value() if ellipse else 0.0,
+            translation=self.translation_current_spin.value(),
+            angle=self.translation_angle_deg if self.motion_mode == "translate" else self.rotate_translate_angle_deg,
+            overlay=self.move_overlay_spin.value(), pulse=self.pulse_current_spin.value(),
+            coil=self.pulse_coil_index, maximum=self.max_current_spin.value(),
+            delta=self.max_delta_spin.value(), period=self.rate_combo.currentData(),
+            ramp_up=self.ramp_start_time_spin.value() if smooth else 0.0,
+            ramp_down=self.ramp_stop_time_spin.value() if smooth else 0.0,
+        )
+        if hermf:
+            effective = motion.effective_gains()
+            limited = effective != motion.gains
+            self.gain_note.setText("限幅 " + " / ".join(f"{g:.3f}" for g in effective)
+                                   if limited else "交流增益 · 直流中心不变")
+            self.gain_note.setStyleSheet("color: #e58625; font-weight: bold" if limited else "")
+            self.display_gains = effective
+        self.controller.set_motion(motion, start=start, event=event)
+        self.update_mode_display()
+
+    def log_shape_change(self, index):
+        if self.motion_mode == "rotate":
+            self.log(self.get_recording_motion_text())
+
+    def start_motion(self, mode):
+        self.motion_mode = mode
+        self.sync_motion(start=True)
+        self.refresh_output()
+        self.log(self.get_recording_motion_text())
 
     def set_translate(self, angle_deg):
-        """进入平动模式；再次点击同一方向则停止。"""
         if self.motion_mode == "translate" and self.translation_angle_deg == angle_deg:
-            self.log(f"再次点击平动方向：angle={angle_deg} deg，停止输出")
-            self.stop_all()
-            return
-
-        self.motion_mode = "translate"
+            return self.stop_all()
         self.translation_angle_deg = angle_deg
-        self.motion_start_time = time.time()
-        self.idle_zero_sent = False
-        self.ramp_stop_start_time = None
-        self.log(f"进入平动模式：angle={angle_deg} deg")
-        self.update_mode_display()
+        self.start_motion("translate")
 
     def set_rotate(self, direction):
-        """进入旋转模式；再次点击同一方向则停止。"""
         if self.motion_mode == "rotate" and self.rotate_direction == direction:
-            text = "顺时针" if direction == "CW" else "逆时针"
-            self.log(f"再次点击{text}旋转，停止输出")
-            self.stop_all()
-            return
-
-        self.motion_mode = "rotate"
+            return self.stop_all()
         self.rotate_direction = direction
-        self.motion_start_time = time.time()
-        self.idle_zero_sent = False
-        self.ramp_stop_start_time = None
-        text = "顺时针" if direction == "CW" else "逆时针"
-        self.log(f"进入旋转模式：{text}")
-        self.update_mode_display()
+        self.start_motion("rotate")
 
     def set_rotate_translate(self, angle_deg):
-        """进入旋转叠加平动模式；再次点击同一方向则停止。"""
         if self.motion_mode == "rotate_translate" and self.rotate_translate_angle_deg == angle_deg:
-            self.log(f"再次点击组合控制方向：angle={angle_deg} deg，停止输出")
-            self.stop_all()
-            return
-
-        self.motion_mode = "rotate_translate"
+            return self.stop_all()
         self.rotate_translate_angle_deg = angle_deg
-        self.motion_start_time = time.time()
-        self.idle_zero_sent = False
-        self.ramp_stop_start_time = None
-        self.log(f"进入组合控制模式：旋转 + 平动 angle={angle_deg} deg")
-        self.update_mode_display()
+        self.start_motion("rotate_translate")
 
     def start_pulse(self, coil_index):
-        """按下单线圈点动按钮。"""
-        self.motion_mode = "pulse"
         self.pulse_coil_index = coil_index
-        self.motion_start_time = time.time()
-        self.idle_zero_sent = False
-        self.ramp_stop_start_time = None
-        command_index = self.command_channel_to_logical_coil.index(coil_index)
-        self.log(f"点动开始：逻辑 a{coil_index} -> 发送 a{command_index}")
-        self.update_mode_display()
+        self.start_motion("pulse")
 
     def stop_pulse(self):
-        """松开点动按钮后立即停止输出。
+        self.stop_all(force_immediate=True, event="pulse_release")
 
-        点动用于测试单路线圈接线，松手即断输出更符合安全直觉，因此这里不走缓停止。
-        """
-        self.log("点动停止")
-        self.stop_all(force_immediate=True)
-
-    def stop_all(self, force_immediate=False):
-        """停止所有输出；普通停止可走缓停止，强制停止立即归零。"""
-        if (
-            not force_immediate
-            and self.motion_mode not in ("idle", "ramp_stop")
-            and self.is_ramp_enabled()
-            and self.ramp_stop_time_spin.value() > 0
-        ):
-            self.start_ramp_stop()
-            return
-
-        self.motion_mode = "idle"
-        self.idle_zero_sent = True
-        self.ramp_stop_start_time = None
-        self.last_currents = [0, 0, 0, 0, 0, 0]
-        self.send_currents([0, 0, 0, 0, 0, 0])
-        self.update_current_display([0, 0, 0, 0, 0, 0])
-        self.log("停止输出：六路零电流")
-        self.update_mode_display()
+    def stop_all(self, force_immediate=False, event="stop"):
+        self.controller.stop(immediate=force_immediate, event=event)
+        self.refresh_output()
+        self.log(self.get_recording_motion_text())
 
     def emergency_stop(self):
-        """急停：强制立即归零，不走缓停止，不关闭串口和摄像头。"""
-        self.motion_mode = "idle"
-        self.idle_zero_sent = True
-        self.ramp_stop_start_time = None
-        self.ramp_stop_start_currents = [0, 0, 0, 0, 0, 0]
-        self.last_currents = [0, 0, 0, 0, 0, 0]
-        self.send_currents([0, 0, 0, 0, 0, 0])
-        self.update_current_display([0, 0, 0, 0, 0, 0])
-        self.log("急停触发：六路电流已归零")
-        self.update_mode_display()
+        self.stop_all(force_immediate=True, event="emergency_stop")
 
-    def start_ramp_stop(self):
-        """进入缓停止状态，从当前输出逐步衰减到 0。"""
-        self.motion_mode = "ramp_stop"
-        self.ramp_stop_start_time = time.time()
-        self.ramp_stop_start_currents = self.last_currents.copy()
-        self.idle_zero_sent = False
-        self.log("开始缓停止")
-        self.update_mode_display()
-
-    def control_loop(self):
-        """周期性生成并发送电流。"""
-        try:
-            if self.motion_mode == "idle":
-                if not self.idle_zero_sent:
-                    self.stop_all()
-                return
-
-            if self.motion_mode == "ramp_stop":
-                currents = self.generate_ramp_stop_currents()
-                self.send_currents(currents)
-                self.update_current_display(currents)
-                return
-
-            if self.motion_mode == "translate":
-                target = self.generate_translation_currents()
-            elif self.motion_mode == "rotate":
-                target = self.generate_rotation_currents()
-            elif self.motion_mode == "rotate_translate":
-                target = self.generate_rotate_translate_currents()
-            elif self.motion_mode == "pulse":
-                target = self.generate_pulse_currents()
-            else:
-                target = [0, 0, 0, 0, 0, 0]
-
-            target = self.apply_start_ramp(target)
-            currents = self.apply_current_slew_limit(target)
-            self.send_currents(currents)
-            self.update_current_display(currents)
-        except Exception as exc:
-            self.log(f"控制循环异常：{exc}")
-
-    def generate_translation_currents(self):
-        """根据目标方向用 a0/a2/a4 合成平动电流。"""
-        phi = math.radians(self.translation_angle_deg)
-        current_value = min(self.translation_current_spin.value(), self.max_current_spin.value())
-        return self.compose_planar_field_currents(
-            phi,
-            current_value,
-            self.translation_motion_coils,
-        )
-
-    def generate_rotation_currents(self):
-        """用 a0-a5 合成旋转平面方向。"""
-        t = time.time() - self.motion_start_time
-        omega = 2.0 * math.pi * self.frequency_spin.value()
-        phase = -omega * t if self.rotate_direction == "CW" else omega * t
-
-        amplitude = self.rotation_amplitude_spin.value()
-        return self.compose_planar_field_currents(
-            phase,
-            amplitude,
-            self.rotation_motion_coils,
-            self.bias_current_spin.value(),
-        )
-
-    def generate_rotate_translate_currents(self):
-        """用 a0-a5 合成旋转叠加平动的平面方向。"""
-        t = time.time() - self.motion_start_time
-        omega = 2.0 * math.pi * self.frequency_spin.value()
-        phase = -omega * t if self.rotate_direction == "CW" else omega * t
-
-        rot_amp = self.rotation_amplitude_spin.value()
-        move_amp = self.move_overlay_spin.value()
-        phi = math.radians(self.rotate_translate_angle_deg)
-
-        vector_x = rot_amp * math.cos(phase) + move_amp * math.cos(phi)
-        vector_y = rot_amp * math.sin(phase) + move_amp * math.sin(phi)
-        vector_amp = math.hypot(vector_x, vector_y)
-        if vector_amp <= 1e-9:
-            return [0, 0, 0, 0, 0, 0]
-
-        current_value = min(vector_amp, self.max_current_spin.value())
-        return self.compose_planar_field_currents(
-            math.atan2(vector_y, vector_x),
-            current_value,
-            self.rotation_motion_coils,
-            self.bias_current_spin.value(),
-        )
-
-    def compose_active_motion_currents(self, angle_rad, peak_current):
-        """Use a0/a2/a4 to synthesize one planar direction."""
-        return self.compose_planar_field_currents(
-            angle_rad,
-            peak_current,
-            self.translation_motion_coils,
-        )
-
-    def compose_planar_field_currents(
-        self,
-        angle_rad,
-        peak_current,
-        coil_indices,
-        bias_current=0,
-    ):
-        """Synthesize one planar field direction with selected coils."""
-        self.update_safety_limits()
-        bias_current = max(0, min(self.max_current, int(round(bias_current))))
-        peak_current = max(0, min(self.max_current - bias_current, int(round(peak_current))))
-        currents = [0, 0, 0, 0, 0, 0]
-        if peak_current <= 0:
-            return currents
-
-        ux = math.cos(angle_rad)
-        uy = math.sin(angle_rad)
-        projections = [
-            ux * self.coil_dirs[index][0] + uy * self.coil_dirs[index][1]
-            for index in coil_indices
-        ]
-
-        # Adding the same offset to an evenly spaced coil set does not change the
-        # planar vector, so use the smallest non-negative offset and scale the
-        # largest channel to peak_current.
-        min_projection = min(projections)
-        weights = [projection - min_projection for projection in projections]
-        max_weight = max(weights)
-        if max_weight <= 1e-9:
-            return currents
-
-        for index, weight in zip(coil_indices, weights):
-            currents[index] = bias_current + peak_current * weight / max_weight
-
-        return self.clamp_currents(currents)
-
-    def generate_pulse_currents(self):
-        """生成单线圈点动电流。"""
-        current_value = min(self.pulse_current_spin.value(), self.max_current_spin.value())
-        currents = [0, 0, 0, 0, 0, 0]
-        if 0 <= self.pulse_coil_index < 6:
-            currents[self.pulse_coil_index] = current_value
-        return currents
-
-    def apply_start_ramp(self, currents):
-        """缓启动：从 idle 进入运动模式后按时间比例逐渐放大目标电流。"""
-        if not self.is_ramp_enabled():
-            return currents
-
-        ramp_time = self.ramp_start_time_spin.value()
-        if ramp_time <= 0:
-            return currents
-
-        elapsed_time = time.time() - self.motion_start_time
-        ramp_factor = min(1.0, max(0.0, elapsed_time / ramp_time))
-        return [value * ramp_factor for value in currents]
-
-    def generate_ramp_stop_currents(self):
-        """缓停止：从进入缓停瞬间的电流逐渐衰减到 0。"""
-        if self.ramp_stop_start_time is None:
-            self.motion_mode = "idle"
-            self.idle_zero_sent = True
-            self.last_currents = [0, 0, 0, 0, 0, 0]
+    def refresh_output(self):
+        if self.recording:
+            try:
+                self.video_log.flush()
+            except Exception as exc:
+                self.log(f"日志写入失败，停止录像：{exc}")
+                self.stop_recording()
+        mode, currents, rate, connected, error = self.controller.status()
+        if self.motion_mode != mode:
+            self.motion_mode = mode
             self.update_mode_display()
-            return [0, 0, 0, 0, 0, 0]
-
-        ramp_time = self.ramp_stop_time_spin.value()
-        elapsed_time = time.time() - self.ramp_stop_start_time
-        ramp_factor = 0.0 if ramp_time <= 0 else max(0.0, 1.0 - elapsed_time / ramp_time)
-        currents = [
-            max(0, min(self.max_current_spin.value(), int(round(value * ramp_factor))))
-            for value in self.ramp_stop_start_currents
-        ]
-
-        if ramp_factor <= 0:
-            currents = [0, 0, 0, 0, 0, 0]
-            self.motion_mode = "idle"
-            self.idle_zero_sent = True
-            self.ramp_stop_start_time = None
-            self.ramp_stop_start_currents = [0, 0, 0, 0, 0, 0]
-            self.last_currents = [0, 0, 0, 0, 0, 0]
-            self.log("缓停止完成")
-            self.update_mode_display()
+        if error:
+            if error != self.last_error:
+                self.log(error)
+                self.last_error = error
+            self.serial_status_label.setText("故障，请重连")
+            self.rate_label.setText("输出未知")
+            for i, label in enumerate(self.current_labels):
+                label.setText(f"a{i}: —")
+            return
+        if connected:
+            self.rate_label.setText(f"写入 {rate:.1f} Hz" if rate else "写入 —")
         else:
-            self.last_currents = currents.copy()
-
-        return currents
-
-    def apply_current_slew_limit(self, currents):
-        """对六路电流做变化率限制。"""
-        self.update_safety_limits()
-        limited = []
-        for i, target in enumerate(currents):
-            target = max(0, min(self.max_current, int(round(target))))
-            delta = target - self.last_currents[i]
-
-            if delta > self.max_delta:
-                value = self.last_currents[i] + self.max_delta
-            elif delta < -self.max_delta:
-                value = self.last_currents[i] - self.max_delta
-            else:
-                value = target
-
-            value = max(0, min(self.max_current, int(round(value))))
-            limited.append(value)
-
-        self.last_currents = limited.copy()
-        return limited
-
-    def send_currents(self, currents):
-        """按旧协议通过串口发送 6 通道电流值命令。"""
-        try:
-            logical_currents = [
-                max(0, min(self.max_current_spin.value(), int(round(value))))
-                for value in currents
-            ]
-            safe_currents = [
-                logical_currents[logical_index]
-                for logical_index in self.command_channel_to_logical_coil
-            ]
-            cmd = (
-                f"a0:{safe_currents[0]:02d},"
-                f"a1:{safe_currents[1]:02d},"
-                f"a2:{safe_currents[2]:02d},"
-                f"a3:{safe_currents[3]:02d},"
-                f"a4:{safe_currents[4]:02d},"
-                f"a5:{safe_currents[5]:02d}\r\n"
-            )
-
-            if self.ser and self.ser.is_open:
-                try:
-                    self.ser.write(cmd.encode())
-                except Exception as exc:
-                    self.log(f"串口发送失败：{exc}")
-                    self.serial_status_label.setText("未连接")
-                    try:
-                        self.ser.close()
-                    except Exception:
-                        pass
-                    self.ser = None
-
-            if hasattr(self, "verbose_command_log_checkbox") and self.verbose_command_log_checkbox.isChecked():
-                now = time.time()
-                if now - self.last_command_log_time > 0.5:
-                    logical_text = ",".join(
-                        f"a{i}:{value:02d}" for i, value in enumerate(logical_currents)
-                    )
-                    self.log(f"逻辑输出：{logical_text} | 发送：{cmd.strip()}")
-                    self.last_command_log_time = now
-        except Exception as exc:
-            self.log(f"生成串口命令失败：{exc}")
+            self.rate_label.setText("仅预览")
+        self.update_current_display(currents)
+        now = time.monotonic()
+        if (self.verbose_command_log_checkbox.isChecked() and mode != "idle"
+                and now - self.last_command_log_time >= 0.5):
+            prefix = "写入" if connected else "预览"
+            self.log(f"{prefix}：{encode(currents).decode().strip()}")
+            self.last_command_log_time = now
 
     def update_current_display(self, currents):
         """更新 a0-a5 当前输出电流显示。"""
@@ -965,13 +794,6 @@ class MicroClusterManualControlGUI(QMainWindow):
         if hasattr(self, "log_edit"):
             self.log_edit.setPlainText("\n".join(self.log_lines))
             self.log_edit.verticalScrollBar().setValue(self.log_edit.verticalScrollBar().maximum())
-
-    def update_safety_limits(self):
-        """同步 GUI 中的安全参数。"""
-        if hasattr(self, "max_current_spin"):
-            self.max_current = self.max_current_spin.value()
-        if hasattr(self, "max_delta_spin"):
-            self.max_delta = self.max_delta_spin.value()
 
     def is_ramp_enabled(self):
         """读取缓启动/缓停止开关状态。"""
@@ -997,13 +819,22 @@ class MicroClusterManualControlGUI(QMainWindow):
         }
         return names.get(int(angle_deg), f"{angle_deg}°方向")
 
+    def rotation_detail(self):
+        shape = self.shape_combo.currentData()
+        if shape == "ellipse":
+            return f"  b/a={self.ratio_spin.value():.2f}  {self.axis_spin.value():g}°"
+        if shape == "HeRMF":
+            return "  CP " + "/".join(f"{g:.3f}" for g in self.display_gains)
+        return ""
+
     def get_recording_motion_text(self):
         """生成写入录像画面的当前运动模式文字。"""
         if self.motion_mode == "translate":
             return f"{self.angle_to_recording_name(self.translation_angle_deg)}平动"
         if self.motion_mode == "rotate":
             rotate_text = "顺时针" if self.rotate_direction == "CW" else "逆时针"
-            return f"{rotate_text}旋转"
+            shape = self.shape_combo.currentText().split()[0]
+            return f"{shape}{rotate_text}  {self.frequency_spin.value():g} Hz{self.rotation_detail()}"
         if self.motion_mode == "rotate_translate":
             rotate_text = "顺时针" if self.rotate_direction == "CW" else "逆时针"
             translate_text = self.angle_to_recording_name(self.rotate_translate_angle_deg)
@@ -1014,9 +845,9 @@ class MicroClusterManualControlGUI(QMainWindow):
             return "缓停止"
         return "停止"
 
-    def draw_recording_motion_overlay(self, frame):
+    def draw_recording_motion_overlay(self, frame, prefix=""):
         """在录像帧右下角绘制当前运动模式。"""
-        text = self.get_recording_motion_text()
+        text = prefix + self.get_recording_motion_text()
         if not text:
             return frame
 
@@ -1069,7 +900,7 @@ class MicroClusterManualControlGUI(QMainWindow):
         mode_names = {
             "idle": "停止 / Idle",
             "translate": "平动",
-            "rotate": "旋转",
+            "rotate": self.shape_combo.currentText().split()[0] + "旋转",
             "rotate_translate": "旋转 + 平动",
             "pulse": "单线圈点动",
             "ramp_stop": "缓停止",
@@ -1080,6 +911,7 @@ class MicroClusterManualControlGUI(QMainWindow):
             direction_text = self.angle_to_name(self.translation_angle_deg)
         elif self.motion_mode == "rotate":
             direction_text = "顺时针" if self.rotate_direction == "CW" else "逆时针"
+            direction_text += self.rotation_detail()
         elif self.motion_mode == "rotate_translate":
             rotate_text = "顺时针" if self.rotate_direction == "CW" else "逆时针"
             direction_text = f"{rotate_text} + {self.angle_to_name(self.rotate_translate_angle_deg)}"
@@ -1091,7 +923,7 @@ class MicroClusterManualControlGUI(QMainWindow):
             direction_text = "-"
 
         frequency_text = f"{self.frequency_spin.value():.2f} Hz" if hasattr(self, "frequency_spin") else "-"
-        record_text = "录制中" if self.recording else "未开始"
+        record_text = "录制中 · CSV 同步" if self.recording else "未开始"
         if self.is_ramp_enabled():
             ramp_text = (
                 f"开启，启动 {self.ramp_start_time_spin.value():.2f}s / "
@@ -1106,54 +938,10 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.record_status_label.setText(f"录像：{record_text}")
         self.ramp_status_label.setText(f"缓启动/缓停止：{ramp_text}")
 
-    def clamp_currents(self, currents):
-        """将电流限制在 [0, max_current]。"""
-        self.update_safety_limits()
-        return [
-            max(0, min(self.max_current, int(round(value))))
-            for value in currents
-        ]
-
     def closeEvent(self, event):
-        """关闭窗口时安全释放资源。"""
-        try:
-            self.control_timer.stop()
-        except Exception:
-            pass
-
-        try:
-            self.camera_timer.stop()
-        except Exception:
-            pass
-
-        try:
-            if self.recording:
-                self.stop_recording()
-        except Exception:
-            pass
-
-        try:
-            self.motion_mode = "idle"
-            self.idle_zero_sent = True
-            self.last_currents = [0, 0, 0, 0, 0, 0]
-            self.send_currents([0, 0, 0, 0, 0, 0])
-        except Exception:
-            pass
-
-        try:
-            if self.ser and self.ser.is_open:
-                self.ser.close()
-            self.ser = None
-        except Exception:
-            pass
-
-        try:
-            if self.cap and self.cap.isOpened():
-                self.cap.release()
-            self.cap = None
-        except Exception:
-            pass
-
+        self.monitor_timer.stop()
+        self.controller.close()
+        self.close_camera(silent=True)
         event.accept()
 
 

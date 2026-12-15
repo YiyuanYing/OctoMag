@@ -1,0 +1,288 @@
+"""Offline tests. No hardware, camera or live serial ports are opened."""
+import csv
+import math
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+import cv2
+import numpy as np
+from PySide6.QtWidgets import QApplication
+from micro_swarm_manual_control_gui import MicroClusterManualControlGUI
+from swarm_control import DIRECTIONS, Motion, ZERO, encode, rotation_vector, target_currents
+
+
+class FakePort:
+    def __init__(self):
+        self.frames = []
+        self.closed = False
+        self.short_write = False
+
+    def write(self, frame):
+        if self.closed:
+            raise OSError("port closed")
+        self.frames.append(frame)
+        return len(frame) - int(self.short_write)
+
+    def close(self):
+        self.closed = True
+
+
+class WaveformTests(unittest.TestCase):
+    def test_hermf_unity_equals_circle_and_ignores_ellipse(self):
+        circular = Motion(mode="rotate")
+        hermf = Motion(mode="rotate", shape="HeRMF", ratio=0.4, axis=67)
+        for i in range(360):
+            phase = math.radians(i)
+            self.assertEqual(target_currents(circular, phase), target_currents(hermf, phase))
+
+    def test_independent_pairs_preserve_dc_phase_and_other_channels(self):
+        for k, pair in enumerate(((0, 3), (2, 5), (4, 1))):
+            gains = [1.0, 1.0, 1.0]
+            gains[k] = 1.2
+            m = Motion(mode="rotate", shape="HeRMF", gains=tuple(gains))
+            for i in range(100):
+                phase = math.tau * i / 100
+                ref = target_currents(Motion(mode="rotate"), phase)
+                out = target_currents(m, phase)
+                for ch, value in enumerate(out):
+                    dx, dy = DIRECTIONS[ch]
+                    if ch in pair:
+                        self.assertAlmostEqual(value, 20 + 18 * (dx * math.cos(phase)
+                                                                + dy * math.sin(phase)), delta=0.501)
+                    else:
+                        self.assertEqual(value, ref[ch])
+                self.assertLessEqual(abs(out[pair[0]] + out[pair[1]] - 40), 1)
+
+    def test_hermf_headroom(self):
+        m = Motion(mode="rotate", shape="HeRMF", gains=(2, 0, 1))
+        self.assertEqual(m.effective_gains(), (4/3, 0, 1))
+        for i in range(100):
+            values = target_currents(m, i / 10)
+            self.assertEqual((values[2], values[5]), (20, 20))
+            self.assertTrue(all(0 <= v <= 40 for v in values))
+        m = Motion(mode="rotate", shape="HeRMF", gains=(3, 2, 1), maximum=18)
+        self.assertEqual(m.effective_gains(), (1, 1, 1))
+        self.assertTrue(all(0 <= v <= 18 for i in range(100) for v in target_currents(m, i)))
+
+    def test_frame(self):
+        self.assertEqual(encode((0, 3, 10, 30, 99, 100)),
+                         b"a0:00,a1:03,a2:10,a3:30,a4:99,a5:100\r\n")
+
+    def test_axis_and_ratio(self):
+        for angle in (0, 30, 90, 135, 180):
+            a = math.radians(angle)
+            for phase in (a, a + math.pi / 2, a + math.pi):
+                x, y = rotation_vector(phase, 1, angle)
+                self.assertAlmostEqual(x, math.cos(phase))
+                self.assertAlmostEqual(y, math.sin(phase))
+                m = Motion(mode="rotate", ratio=0.6, axis=angle)
+                currents = target_currents(m, phase)
+                # Reconstruct the commanded vector using the six coil directions.
+                x, y = (sum(i * d[k] for i, d in zip(currents, DIRECTIONS)) for k in range(2))
+                self.assertAlmostEqual(x * math.cos(a) + y * math.sin(a),
+                                       45 * math.cos(phase - a), delta=2)
+                self.assertAlmostEqual(y * math.cos(a) - x * math.sin(a),
+                                       27 * math.sin(phase - a), delta=2)
+
+    def test_10hz_at_200_updates_per_second(self):
+        for ratio in (1, 0.7):
+            m = Motion(mode="rotate", frequency=10, ratio=ratio, axis=35)
+            frames = [target_currents(m, i * math.tau * m.frequency * m.period) for i in range(21)]
+            self.assertTrue(all(5 <= v <= 35 for frame in frames for v in frame))
+            self.assertLessEqual(max(abs(x-y) for a, b in zip(frames, frames[1:])
+                                     for x, y in zip(a, b)), m.delta)
+
+    def test_other_modes_and_limits(self):
+        self.assertEqual(target_currents(Motion(mode="pulse", coil=3, maximum=12), 0),
+                         (0, 0, 0, 12, 0, 0))
+        self.assertEqual(target_currents(Motion(mode="translate", angle=30), 0),
+                         (0, 0, 0, 0, 30, 0))
+        for mode in ("rotate", "rotate_translate", "translate"):
+            m = Motion(mode=mode, amplitude=80, bias=7, maximum=18)
+            for i in range(90):
+                self.assertTrue(all(0 <= v <= 18 for v in target_currents(m, i / 10)))
+
+
+class InterfaceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        with patch("serial.tools.list_ports.comports", return_value=[]):
+            self.w = MicroClusterManualControlGUI()
+        self.addCleanup(self.w.close)
+        self.port = FakePort()
+        with patch("serial.Serial", return_value=self.port):
+            self.w.connect_serial()
+        self.assertEqual(self.port.frames, [encode(ZERO)])
+
+    def wait_for(self, condition):
+        deadline = time.monotonic() + 1
+        while not condition() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(condition())
+
+    def test_gui_blocked_and_live_ellipse(self):
+        w = self.w
+        w.set_rotate("CCW")
+        # Without Qt event processing, command writes must continue.
+        self.wait_for(lambda: len(self.port.frames) >= 8)
+        w.shape_combo.setCurrentIndex(1)
+        w.ratio_spin.setValue(0.5)
+        w.axis_spin.setValue(90)
+        self.assertIn("b/a=0.50", w.get_recording_motion_text())
+        self.assertTrue(w.axis_spin.isEnabled())
+        w.set_rotate("CW")
+        self.assertIn("顺时针", w.get_recording_motion_text())
+        w.emergency_stop_button.click()
+        self.assertEqual(self.port.frames[-1], encode(ZERO))
+        n = len(self.port.frames)
+        w.frequency_spin.setValue(10)
+        time.sleep(0.04)
+        self.assertEqual(len(self.port.frames), n)
+
+    def test_ramp_and_pulse_stop(self):
+        w = self.w
+        w.ramp_enable_checkbox.setChecked(True)
+        w.ramp_start_time_spin.setValue(0.02)
+        w.ramp_stop_time_spin.setValue(0.05)
+        w.set_translate(90)
+        self.wait_for(lambda: self.port.frames[-1] != encode(ZERO))
+        w.stop_all()
+        self.wait_for(lambda: w.controller.status()[0] == "idle")
+        self.assertEqual(self.port.frames[-1], encode(ZERO))
+        w.start_pulse(2)
+        self.wait_for(lambda: self.port.frames[-1] != encode(ZERO))
+        w.stop_pulse()
+        self.assertEqual(self.port.frames[-1], encode(ZERO))
+
+    def test_disconnect_and_reconnect_stay_idle(self):
+        w = self.w
+        w.set_rotate_translate(90)
+        self.wait_for(lambda: self.port.frames[-1] != encode(ZERO))
+        w.disconnect_serial()
+        self.assertTrue(self.port.closed)
+        self.assertEqual(self.port.frames[-1], encode(ZERO))
+        new = FakePort()
+        with patch("serial.Serial", return_value=new):
+            w.connect_serial()
+        time.sleep(0.04)
+        self.assertEqual(new.frames, [encode(ZERO)])
+        w.set_rotate("CW")
+        self.wait_for(lambda: new.frames[-1] != encode(ZERO))
+        w.close()
+        self.assertTrue(new.closed)
+        self.assertEqual(new.frames[-1], encode(ZERO))
+
+    def test_short_write_halts_output(self):
+        self.port.short_write = True
+        self.w.set_rotate("CW")
+        self.wait_for(lambda: self.port.closed)
+        self.w.refresh_output()
+        self.assertEqual(self.w.motion_mode, "idle")
+        self.assertIn("未知", self.w.rate_label.text())
+        self.w.set_rotate("CCW")
+        self.assertEqual(self.w.motion_mode, "idle")
+
+    def start_video(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        frame = np.zeros((360, 640, 3), dtype=np.uint8)
+        self.w.cap = Mock()
+        self.w.cap.read.return_value = (True, frame)
+        with patch("micro_swarm_manual_control_gui.datetime") as date:
+            date.now.return_value.strftime.return_value = str(Path(tmp.name) / "session.avi")
+            self.w.start_recording()
+        self.addCleanup(self.w.stop_recording)
+        self.assertTrue(self.w.recording, self.w.log_lines)
+        return Path(self.w.video_filename)
+
+    def test_video_frame_matching_and_operation_history(self):
+        w = self.w
+        path = self.start_video()
+        first = len(self.port.frames)
+        w.update_camera_frame()
+        w.frequency_spin.setValue(8)
+        w.set_rotate("CCW")
+        self.wait_for(lambda: len(self.port.frames) >= first + 5)
+        w.update_camera_frame()
+        w.shape_combo.setCurrentIndex(1)
+        w.ratio_spin.setValue(0.63)
+        w.update_camera_frame()
+        w.shape_combo.setCurrentIndex(2)
+        w.gain_spins[0].setValue(1.5)
+        w.gain_spins[1].setValue(0.8)
+        self.assertIn("1.333/0.800/1.000", w.get_recording_motion_text())
+        w.update_camera_frame()
+        w.reset_gains_button.click()
+        w.update_camera_frame()
+        w.shape_combo.setCurrentIndex(1)
+        self.assertEqual(w.ratio_spin.value(), 0.63)
+        w.emergency_stop_button.click()
+        w.update_camera_frame()
+        w.stop_recording()
+        with path.with_suffix(".csv").open(encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.DictReader(f))
+        events = [r["event"] for r in rows]
+        self.assertEqual(events[0], "record_start")
+        self.assertEqual(events[-1], "record_stop")
+        self.assertIn("emergency_stop", events)
+        self.assertEqual(events.count("reset_gains"), 1)
+        self.assertEqual(events.count("gain_change"), 2)
+        self.assertEqual(events.count("shape_change"), 3)
+        times = [float(r["elapsed_s"]) for r in rows]
+        self.assertEqual(times, sorted(times))
+        commands = [encode(tuple(int(r[f"a{i}"]) for i in range(6)))
+                    for r in rows if r["event"] == "command"]
+        self.assertEqual(commands, self.port.frames[first:])
+        frames = [r for r in rows if r["event"] == "frame"]
+        video = cv2.VideoCapture(str(path))
+        try:
+            self.assertTrue(video.isOpened())
+            for i, row in enumerate(frames):
+                self.assertTrue(video.read()[0])
+                self.assertEqual(int(row["frame_index"]), i)
+                self.assertAlmostEqual(float(row["video_s"]), i / video.get(cv2.CAP_PROP_FPS), places=5)
+            self.assertFalse(video.read()[0])
+        finally:
+            video.release()
+        self.assertEqual(len(frames), 6)
+        self.assertEqual(frames[2]["ellipse_ratio"], "0.63")
+        self.assertEqual(frames[3]["shape"], "HeRMF")
+        self.assertEqual(frames[3]["cp1"], "1.5")
+        self.assertAlmostEqual(float(frames[3]["cp1_limited"]), 4/3)
+        self.assertEqual(frames[4]["cp1"], "1.0")
+        self.assertEqual(frames[5]["mode"], "idle")
+
+    def test_recording_preview_and_camera_shutdown(self):
+        self.w.disconnect_serial()
+        self.w.set_rotate("CW")
+        path = self.start_video()
+        self.w.update_camera_frame()
+        self.w.close_camera()
+        self.assertFalse(self.w.recording)
+        with path.with_suffix(".csv").open(encoding="utf-8-sig") as f:
+            rows = list(csv.DictReader(f))
+        self.assertTrue(all(r["output"] == "preview" for r in rows))
+        self.assertEqual(rows[0]["direction"], "CW")
+        self.assertEqual(rows[-1]["event"], "record_stop")
+
+    def test_log_failure_closes_video_without_stopping_control(self):
+        self.w.set_rotate("CW")
+        self.start_video()
+        with patch.object(self.w.video_log, "flush", side_effect=OSError("disk full")):
+            self.w.refresh_output()
+        self.assertFalse(self.w.recording)
+        self.assertIsNone(self.w.video_writer)
+        self.assertEqual(self.w.controller.status()[0], "rotate")
+        self.assertIn("disk full", self.w.log_lines[-1])
+
+
+if __name__ == "__main__":
+    unittest.main()

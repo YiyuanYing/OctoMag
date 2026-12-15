@@ -5,3 +5,4 @@ __pycache__/
 **/*.pyc
 */.avi
 **/*.avi
+video_*.csv
