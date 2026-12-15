@@ -30,7 +30,10 @@ from PySide6.QtWidgets import (
 
 
 from recording_log import RecordingLog, VIDEO_FPS
-from swarm_control import BAUD_RATE, COIL_PAIRS, UNIT_GAINS, Controller, Motion, encode
+from swarm_control import (
+    BAUD_RATE, CMD_MAX, COIL_PAIRS, DEFAULT_LIMIT, DEFAULT_PERIOD, FRAME_BYTES,
+    MAX_DELTA, UNIT_GAINS, Controller, Motion, encode,
+)
 
 
 class MicroClusterManualControlGUI(QMainWindow):
@@ -119,13 +122,13 @@ class MicroClusterManualControlGUI(QMainWindow):
 
     def build_serial_ui(self):
         """串口连接区。"""
-        group = QGroupBox("串口连接区")
+        group = QGroupBox("串口连接区 · STM32 43 字节")
         layout = QGridLayout(group)
 
         self.port_combo = QComboBox()
         self.port_combo.setEditable(True)
         self.port_combo.setMinimumWidth(140)
-        self.port_combo.setCurrentText("COM7")
+        self.port_combo.lineEdit().setPlaceholderText("选择驱动板串口")
 
         refresh_button = QPushButton("刷新串口")
         connect_button = QPushButton("连接串口")
@@ -143,7 +146,8 @@ class MicroClusterManualControlGUI(QMainWindow):
         layout.addWidget(disconnect_button, 1, 1)
         layout.addWidget(self.serial_status_label, 1, 2)
         self.rate_combo = QComboBox()
-        for label, period in [("200 Hz", 0.005), ("100 Hz", 0.01), ("33.3 Hz", 0.03)]:
+        for label, period in [("30 Hz · 33 ms", DEFAULT_PERIOD), ("33.3 Hz", 0.03),
+                              ("100 Hz", 0.01), ("200 Hz", 0.005)]:
             self.rate_combo.addItem(label, period)
         self.rate_label = QLabel("仅预览")
         self.rate_label.setToolTip("最近约 1 秒成功写入主机串口的帧率，不代表下位机执行频率")
@@ -221,7 +225,7 @@ class MicroClusterManualControlGUI(QMainWindow):
         layout = QGridLayout(group)
 
         self.translation_current_spin = QSpinBox()
-        self.translation_current_spin.setRange(0, 999)
+        self.translation_current_spin.setRange(0, CMD_MAX)
         self.translation_current_spin.setValue(30)
 
         forward_button = QPushButton("前进")
@@ -267,20 +271,20 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.frequency_spin.setSuffix(" Hz")
 
         self.rotation_amplitude_spin = QSpinBox()
-        self.rotation_amplitude_spin.setRange(0, 999)
+        self.rotation_amplitude_spin.setRange(0, CMD_MAX)
         self.rotation_amplitude_spin.setValue(30)
 
         self.bias_current_spin = QSpinBox()
-        self.bias_current_spin.setRange(0, 999)
+        self.bias_current_spin.setRange(0, CMD_MAX)
         self.bias_current_spin.setValue(5)
 
         self.max_current_spin = QSpinBox()
-        self.max_current_spin.setRange(0, 999)
-        self.max_current_spin.setValue(90)
+        self.max_current_spin.setRange(0, CMD_MAX)
+        self.max_current_spin.setValue(DEFAULT_LIMIT)
 
         self.max_delta_spin = QSpinBox()
-        self.max_delta_spin.setRange(1, 999)
-        self.max_delta_spin.setValue(10)
+        self.max_delta_spin.setRange(1, MAX_DELTA)
+        self.max_delta_spin.setValue(MAX_DELTA)
         self.max_delta_spin.setToolTip("每个发送周期允许的最大指令变化量。提高发送频率会加快允许的爬升速率")
 
         layout.addWidget(cw_button, 0, 0)
@@ -394,7 +398,7 @@ class MicroClusterManualControlGUI(QMainWindow):
         right_button.clicked.connect(lambda: self.set_rotate_translate(0))
 
         self.move_overlay_spin = QSpinBox()
-        self.move_overlay_spin.setRange(0, 999)
+        self.move_overlay_spin.setRange(0, CMD_MAX)
         self.move_overlay_spin.setValue(10)
 
         layout.addWidget(forward_button, 0, 0)
@@ -412,7 +416,7 @@ class MicroClusterManualControlGUI(QMainWindow):
         layout = QGridLayout(group)
 
         self.pulse_current_spin = QSpinBox()
-        self.pulse_current_spin.setRange(0, 999)
+        self.pulse_current_spin.setRange(0, CMD_MAX)
         self.pulse_current_spin.setValue(30)
 
         layout.addWidget(QLabel("点动电流"), 0, 0)
@@ -468,12 +472,12 @@ class MicroClusterManualControlGUI(QMainWindow):
     def refresh_ports(self):
         """刷新串口列表，同时保留手动输入的 COM 号。"""
         try:
-            current_text = self.port_combo.currentText().strip() or "COM7"
+            current_text = self.port_combo.currentText().strip()
             ports = [port.device for port in serial.tools.list_ports.comports()]
 
             self.port_combo.blockSignals(True)
             self.port_combo.clear()
-            if current_text not in ports:
+            if current_text and current_text not in ports:
                 self.port_combo.addItem(current_text)
             for port in ports:
                 self.port_combo.addItem(port)
@@ -486,14 +490,17 @@ class MicroClusterManualControlGUI(QMainWindow):
 
     def connect_serial(self):
         """重新连接前先停止，连接后保持零输出。"""
-        port = self.port_combo.currentText().strip() or "COM7"
+        port = self.port_combo.currentText().strip()
+        if not port:
+            self.log("请选择实际驱动板串口")
+            return
         self.disconnect_serial()
         try:
             device = serial.Serial(port=port, baudrate=BAUD_RATE, timeout=0.1, write_timeout=0.05)
             self.controller.connect(device)
             self.last_error = None
-            self.serial_status_label.setText(f"已连接 {port}")
-            self.log(f"串口已打开：{port}，{BAUD_RATE} baud")
+            self.serial_status_label.setText(f"已打开 {port}")
+            self.log(f"串口已打开：{port}，{BAUD_RATE} baud，STM32 {FRAME_BYTES} 字节。无板端回执验证")
             self.refresh_output()
         except Exception as exc:
             self.log(f"串口连接失败：{port}, {exc}")

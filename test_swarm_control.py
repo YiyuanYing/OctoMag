@@ -70,8 +70,14 @@ class WaveformTests(unittest.TestCase):
         self.assertTrue(all(0 <= v <= 18 for i in range(100) for v in target_currents(m, i)))
 
     def test_frame(self):
-        self.assertEqual(encode((0, 3, 10, 30, 99, 100)),
-                         b"a0:00,a1:03,a2:10,a3:30,a4:99,a5:100\r\n")
+        self.assertEqual(encode(ZERO), b"a0:+00,a1:+00,a2:+00,a3:+00,a4:+00,a5:+00\r\n")
+        self.assertEqual(encode((30, -45, 60, -75, 90, -10)),
+                         b"a0:+30,a1:-45,a2:+60,a3:-75,a4:+90,a5:-10\r\n")
+        self.assertEqual(encode((0, 3, -2, 30, -100, 100)),
+                         b"a0:+00,a1:+03,a2:-02,a3:+30,a4:-99,a5:+99\r\n")
+        for size in (5, 7):
+            with self.assertRaises(ValueError):
+                encode([0]*size)
 
     def test_axis_and_ratio(self):
         for angle in (0, 30, 90, 135, 180):
@@ -91,7 +97,7 @@ class WaveformTests(unittest.TestCase):
 
     def test_10hz_at_200_updates_per_second(self):
         for ratio in (1, 0.7):
-            m = Motion(mode="rotate", frequency=10, ratio=ratio, axis=35)
+            m = Motion(mode="rotate", frequency=10, period=0.005, ratio=ratio, axis=35)
             frames = [target_currents(m, i * math.tau * m.frequency * m.period) for i in range(21)]
             self.assertTrue(all(5 <= v <= 35 for frame in frames for v in frame))
             self.assertLessEqual(max(abs(x-y) for a, b in zip(frames, frames[1:])
@@ -117,6 +123,7 @@ class InterfaceTests(unittest.TestCase):
         with patch("serial.tools.list_ports.comports", return_value=[]):
             self.w = MicroClusterManualControlGUI()
         self.addCleanup(self.w.close)
+        self.w.port_combo.setCurrentText("COM_TEST")
         self.port = FakePort()
         with patch("serial.Serial", return_value=self.port):
             self.w.connect_serial()
@@ -127,6 +134,25 @@ class InterfaceTests(unittest.TestCase):
         while not condition() and time.monotonic() < deadline:
             time.sleep(0.005)
         self.assertTrue(condition())
+
+    def test_stm32_defaults_and_stop_frames(self):
+        w = self.w
+        self.assertEqual(w.rate_combo.currentData(), 0.033)
+        self.assertEqual(w.max_current_spin.value(), 50)
+        self.assertEqual(w.max_current_spin.maximum(), 99)
+        self.assertEqual(w.max_delta_spin.maximum(), 9)
+        zero = b"a0:+00,a1:+00,a2:+00,a3:+00,a4:+00,a5:+00\r\n"
+        self.assertEqual(self.port.frames, [zero])
+        w.start_pulse(3)
+        self.wait_for(lambda: len(self.port.frames) >= 2)
+        self.assertEqual(self.port.frames[1], b"a0:+00,a1:+00,a2:+00,a3:+09,a4:+00,a5:+00\r\n")
+        w.emergency_stop()
+        self.assertEqual(self.port.frames[-1], zero)
+        w.set_rotate("CCW")
+        self.wait_for(lambda: self.port.frames[-1] != zero)
+        w.disconnect_serial()
+        self.assertEqual(self.port.frames[-1], zero)
+        self.assertTrue(all(len(frame) == 43 for frame in self.port.frames))
 
     def test_gui_blocked_and_live_ellipse(self):
         w = self.w

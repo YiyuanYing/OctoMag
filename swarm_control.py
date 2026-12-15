@@ -10,6 +10,11 @@ ANGLES = (150, 210, 270, 330, 30, 90)
 DIRECTIONS = tuple((math.cos(math.radians(a)), math.sin(math.radians(a))) for a in ANGLES)
 ZERO = (0,) * 6
 BAUD_RATE = 115200
+CMD_MAX = 99
+DEFAULT_LIMIT = 50
+MAX_DELTA = 9
+DEFAULT_PERIOD = 0.033
+FRAME_BYTES = 43
 # Opposite coils, in the paper's CP1, CP2, CP3 order.
 COIL_PAIRS = ((0, 3), (2, 5), (4, 1))
 UNIT_GAINS = (1.0, 1.0, 1.0)
@@ -29,11 +34,11 @@ class Motion:
     overlay: int = 10
     pulse: int = 30
     coil: int = 0
-    maximum: int = 90
-    delta: int = 10
+    maximum: int = DEFAULT_LIMIT
+    delta: int = MAX_DELTA
     ramp_up: float = 0.0
     ramp_down: float = 0.0
-    period: float = 0.005
+    period: float = DEFAULT_PERIOD
     shape: str = "circle"
     gains: tuple = UNIT_GAINS
 
@@ -105,7 +110,14 @@ def target_currents(m, phase):
 
 
 def encode(currents):
-    return (",".join(f"a{i}:{v:02d}" for i, v in enumerate(currents)) + "\r\n").encode("ascii")
+    """Fixed STM32 format used by magnetic_dipole_pid.build_command, including zero."""
+    if len(currents) != 6:
+        raise ValueError("Expected six channels a0 through a5")
+    values = [max(-CMD_MAX, min(CMD_MAX, int(round(v)))) for v in currents]
+    frame = (",".join(f"a{i}:{v:+03d}" for i, v in enumerate(values)) + "\r\n").encode("ascii")
+    if len(frame) != FRAME_BYTES:
+        raise ValueError("Invalid STM32 frame length")
+    return frame
 
 
 class Controller:
@@ -176,6 +188,9 @@ class Controller:
         with self._lock:
             if self._closed or self._error:
                 return
+            # Keep telemetry identical to wire values even for non-GUI callers.
+            m = replace(m, maximum=max(0, min(m.maximum, CMD_MAX)),
+                        delta=max(1, min(m.delta, MAX_DELTA)))
             if start:
                 now = time.perf_counter()
                 self._start = self._previous = self._rate_start = now

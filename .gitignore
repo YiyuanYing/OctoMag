@@ -6,3 +6,4 @@ __pycache__/
 */.avi
 **/*.avi
 video_*.csv
+/dipole-pid-control
