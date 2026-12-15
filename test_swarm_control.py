@@ -13,7 +13,8 @@ import cv2
 import numpy as np
 from PySide6.QtWidgets import QApplication
 from micro_swarm_manual_control_gui import MicroClusterManualControlGUI
-from swarm_control import DIRECTIONS, Motion, ZERO, encode, rotation_vector, target_currents
+from swarm_control import (CENTER_MT_PER_A, DIRECTIONS, Motion, ZERO, encode,
+                           limit_step, rotation_vector, target_currents)
 
 
 class FakePort:
@@ -33,6 +34,32 @@ class FakePort:
 
 
 class WaveformTests(unittest.TestCase):
+    def test_center_xy_direction_and_offset_control(self):
+        ac = Motion(mode="rotate", shape="xy_bipolar", bias=99)
+        dc = Motion(mode="rotate", shape="xy_offset")
+        for deg in range(360):
+            a = math.radians(deg)
+            cmd = np.array(target_currents(ac, a))
+            self.assertTrue(np.all(cmd[:3] == -cmd[3:]))
+            self.assertEqual(sum(cmd[:3]), 0)
+            self.assertLessEqual(abs(cmd).max(), 15)
+            np.testing.assert_array_equal(target_currents(dc, a), 20 + cmd)
+            b = cmd @ CENTER_MT_PER_A * (2 / 99)
+            self.assertLess(abs(b[2]), 0.001)
+            self.assertLess(np.linalg.norm(b[:2] - 8.583 * np.array([math.cos(a), math.sin(a)])), 0.45)
+
+    def test_signed_limit_and_xy_extremes(self):
+        self.assertEqual(limit_step((-30, 30), (-40, 40), 12, 9), (-12, 12))
+        self.assertEqual(limit_step((-15, 15), (15, -15), 50, 9), (-6, 6))
+        for shape in ("xy_offset", "xy_bipolar"):
+            for maximum in (0, 1, 5, 20, 50, 99):
+                for amplitude in (0, 1, 3, 30, 99):
+                    m = Motion(mode="rotate", shape=shape, maximum=maximum, amplitude=amplitude)
+                    for i in range(120):
+                        u = target_currents(m, math.tau*i/120)
+                        self.assertLessEqual(max(u), maximum)
+                        self.assertGreaterEqual(min(u), -maximum if shape == "xy_bipolar" else 0)
+
     def test_hermf_unity_equals_circle_and_ignores_ellipse(self):
         circular = Motion(mode="rotate")
         hermf = Motion(mode="rotate", shape="HeRMF", ratio=0.4, axis=67)
@@ -172,6 +199,36 @@ class InterfaceTests(unittest.TestCase):
         w.frequency_spin.setValue(10)
         time.sleep(0.04)
         self.assertEqual(len(self.port.frames), n)
+
+    def test_model_xy_signed_wire_ramp_and_log(self):
+        w = self.w
+        w.shape_combo.setCurrentIndex(w.shape_combo.findData("xy_bipolar"))
+        self.assertFalse(w.bias_current_spin.isEnabled())
+        w.rate_combo.setCurrentIndex(w.rate_combo.findText("100 Hz"))
+        w.frequency_spin.setValue(8)
+        self.assertIn("12.5", w.xy_note.text())
+        w.ramp_enable_checkbox.setChecked(True)
+        w.ramp_start_time_spin.setValue(0)
+        w.ramp_stop_time_spin.setValue(0.05)
+        path = self.start_video()
+        w.set_rotate("CCW")
+        self.wait_for(lambda: b":-" in self.port.frames[-1])
+        w.update_camera_frame()
+        self.assertIn("XY双极", w.get_recording_motion_text())
+        w.stop_all()
+        self.wait_for(lambda: w.controller.status()[0] == "idle")
+        self.assertEqual(self.port.frames[-1], encode(ZERO))
+        w.stop_recording()
+        with path.with_suffix(".csv").open(encoding="utf-8-sig") as f:
+            rows = [r for r in csv.DictReader(f) if r["event"] == "command"]
+        self.assertTrue(any(min(int(r[f"a{i}"]) for i in range(6)) < 0 for r in rows))
+        self.assertTrue(all(r["shape"] == "xy_bipolar" and r["bias"] == "0" for r in rows))
+        w.shape_combo.setCurrentIndex(w.shape_combo.findData("xy_offset"))
+        self.assertTrue(w.bias_current_spin.isEnabled())
+        w.frequency_spin.setValue(20)
+        self.assertIn("受限", w.xy_note.text())
+        w.rate_combo.setCurrentIndex(0)
+        self.assertIn("混叠", w.xy_note.text())
 
     def test_ramp_and_pulse_stop(self):
         w = self.w

@@ -4,6 +4,8 @@ import math
 import threading
 import time
 
+import numpy as np
+
 
 # Top view, physical coils 1..6 in serial order a0..a5.
 ANGLES = (150, 210, 270, 330, 30, 90)
@@ -18,6 +20,25 @@ FRAME_BYTES = 43
 # Opposite coils, in the paper's CP1, CP2, CP3 order.
 COIL_PAIRS = ((0, 3), (2, 5), (4, 1))
 UNIT_GAINS = (1.0, 1.0, 1.0)
+
+# Rows a0..a5: B(0) in mT for +1 A in each coil, exported from the reference
+# DipoleSolver.from_json().field_at(zeros(3), eye(6)[i]) * 1000.
+# N30LM_six_coils_180dipoles.json, model coordinates, not camera coordinates.
+CENTER_MT_PER_A = np.array([
+    [ 8.176534536, -4.720826269, -6.676265341],
+    [-0.000095398,  9.441503908, -6.676259470],
+    [-8.176629933, -4.720881347, -6.676109557],
+    [-8.176718141,  4.720720264,  6.676115427],
+    [ 0.000088208, -9.441499757,  6.676265341],
+    [ 8.176622744,  4.720885498,  6.676115427],
+])
+MODEL_SHAPES = ("xy_offset", "xy_bipolar")
+# Enforce opposing AC commands on a0/a3, a1/a4, a2/a5. Invert the three
+# differential responses once for [cos(phi), sin(phi), 0], then normalize
+# by a single constant over the whole turn. No phase-dependent rescaling.
+_PAIR_RESPONSE = (CENTER_MT_PER_A[:3] - CENTER_MT_PER_A[3:]).T
+_XY_COEFF = np.linalg.solve(_PAIR_RESPONSE, np.eye(3)[:, :2])
+_XY_WEIGHTS = (_XY_COEFF / np.linalg.norm(_XY_COEFF, axis=1).max()).tolist()
 
 
 @dataclass(frozen=True)
@@ -64,10 +85,42 @@ def rotation_vector(phase, ratio, axis):
             u * math.sin(a) + v * math.cos(a))
 
 
+def xy_limits(m):
+    """Peak AC and common DC in command units. Use whole symmetric steps."""
+    if m.shape == "xy_bipolar":
+        return min(m.amplitude // 2, m.maximum), 0
+    peak = max(0, min(m.amplitude, m.maximum - m.bias) // 2)
+    return peak, m.bias + peak if peak else 0
+
+
+def xy_currents(m, phase):
+    peak, center = xy_limits(m)
+    if peak <= 0:
+        return ZERO
+    x, y = math.cos(phase), math.sin(phase)
+    raw = [peak * (a*x + b*y) for a, b in _XY_WEIGHTS]
+    ac = [round(v) for v in raw]
+    # The three pairs have nearly equal axial response. Balance integer rounding
+    # to avoid adding a one-command Z ripple to the nominal planar field.
+    residual = sum(ac)
+    if residual:
+        i = min(range(3), key=lambda j: (raw[j] - ac[j]) * residual)
+        ac[i] -= residual
+    return tuple(center + v for v in ac) + tuple(center - v for v in ac)
+
+
+def limit_step(previous, target, maximum, delta, scale=1.0):
+    """Clamp positive and negative ramps, including a live limit reduction."""
+    return tuple(max(-maximum, min(maximum, last + delta, max(last - delta, round(v * scale))))
+                 for last, v in zip(previous, target))
+
+
 def target_currents(m, phase):
     if m.mode == "pulse":
         return tuple(min(m.pulse, m.maximum) if i == m.coil else 0 for i in range(6))
     if m.mode == "rotate":
+        if m.shape in MODEL_SHAPES:
+            return xy_currents(m, phase)
         span = min(m.amplitude, m.maximum - m.bias)
         if span <= 0:
             return ZERO
@@ -257,7 +310,7 @@ class Controller:
                 self._stop()
                 self._event("ramp_done")
                 return
-            currents = tuple(min(m.maximum, round(v * (1 - elapsed / m.ramp_down)))
+            currents = tuple(max(-m.maximum, min(m.maximum, round(v * (1 - elapsed / m.ramp_down))))
                              for v in self._ramp_from)
         else:
             sign = -1 if m.clockwise else 1
@@ -266,8 +319,7 @@ class Controller:
             self._previous = now
             target = target_currents(m, self._phase)
             scale = elapsed / m.ramp_up if elapsed < m.ramp_up else 1.0
-            currents = tuple(min(m.maximum, last + m.delta, max(last - m.delta, round(v * scale)))
-                             for last, v in zip(self._last, target))
+            currents = limit_step(self._last, target, m.maximum, m.delta, scale)
         self._write(currents)
         if self._port is not None:
             completed = time.perf_counter()

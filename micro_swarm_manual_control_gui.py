@@ -1,5 +1,6 @@
 from datetime import datetime
 from pathlib import Path
+import math
 import sys
 import time
 
@@ -32,7 +33,7 @@ from PySide6.QtWidgets import (
 from recording_log import RecordingLog, VIDEO_FPS
 from swarm_control import (
     BAUD_RATE, CMD_MAX, COIL_PAIRS, DEFAULT_LIMIT, DEFAULT_PERIOD, FRAME_BYTES,
-    MAX_DELTA, UNIT_GAINS, Controller, Motion, encode,
+    MAX_DELTA, MODEL_SHAPES, UNIT_GAINS, Controller, Motion, encode, xy_limits,
 )
 
 
@@ -306,6 +307,9 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.shape_combo.addItem("圆形", "circle")
         self.shape_combo.addItem("椭圆形", "ellipse")
         self.shape_combo.addItem("HeRMF · 三对增益", "HeRMF")
+        self.shape_combo.addItem("XY正偏置 · 模型圆形", "xy_offset")
+        self.shape_combo.addItem("XY双极 · 模型圆形 ±", "xy_bipolar")
+        self.shape_combo.setToolTip("XY 两档按参考模型中心场配相。双极档使用负电流，需核实驱动器极性和通道顺序")
         self.ratio_spin = QDoubleSpinBox()
         self.ratio_spin.setRange(0.10, 1.00)
         self.ratio_spin.setSingleStep(0.05)
@@ -350,6 +354,10 @@ class MicroClusterManualControlGUI(QMainWindow):
         gains.addWidget(self.reset_gains_button, 2, 0)
         gains.addWidget(self.gain_note, 2, 1, 1, 2)
         layout.addWidget(self.gain_panel, 8, 0, 1, 3)
+        self.xy_note = QLabel()
+        self.xy_note.setWordWrap(True)
+        self.xy_note.setMinimumWidth(260)
+        layout.addWidget(self.xy_note, 9, 0, 1, 3)
 
         return group
 
@@ -678,18 +686,22 @@ class MicroClusterManualControlGUI(QMainWindow):
         shape = self.shape_combo.currentData()
         ellipse = shape == "ellipse"
         hermf = shape == "HeRMF"
-        self.ellipse_panel.setVisible(not hermf)
+        model_xy = shape in MODEL_SHAPES
+        bipolar = shape == "xy_bipolar"
+        self.ellipse_panel.setVisible(not hermf and not model_xy)
         self.gain_panel.setVisible(hermf)
+        self.xy_note.setVisible(model_xy)
         self.ratio_spin.setEnabled(ellipse)
         self.axis_spin.setEnabled(ellipse)
-        self.amplitude_label.setText("基础幅值" if hermf else "长轴幅值")
+        self.amplitude_label.setText("峰峰值" if model_xy else ("基础幅值" if hermf else "长轴幅值"))
         smooth = self.is_ramp_enabled()
         motion = Motion(
             shape=shape,
             gains=tuple(s.value() for s in self.gain_spins) if hermf else UNIT_GAINS,
             mode=self.motion_mode, frequency=self.frequency_spin.value(),
             clockwise=self.rotate_direction == "CW",
-            amplitude=self.rotation_amplitude_spin.value(), bias=self.bias_current_spin.value(),
+            amplitude=self.rotation_amplitude_spin.value(),
+            bias=0 if bipolar and self.motion_mode != "rotate_translate" else self.bias_current_spin.value(),
             ratio=self.ratio_spin.value() if ellipse else 1.0,
             axis=self.axis_spin.value() if ellipse else 0.0,
             translation=self.translation_current_spin.value(),
@@ -700,6 +712,19 @@ class MicroClusterManualControlGUI(QMainWindow):
             ramp_up=self.ramp_start_time_spin.value() if smooth else 0.0,
             ramp_down=self.ramp_stop_time_spin.value() if smooth else 0.0,
         )
+        if model_xy:
+            peak, center = xy_limits(motion)
+            samples = 1 / (motion.frequency * motion.period)
+            note = f"模型 XY · {center-peak:+d} 至 {center+peak:+d} · 约 {samples:.1f} 帧/圈"
+            if samples <= 2:
+                note += "\n采样混叠，旋转方向无法保证"
+            elif 2 * peak * math.sin(math.pi / samples) > motion.delta:
+                note += "\n每帧变化量可能受限，波形会失真"
+            elif not peak:
+                note += "\n有效峰值为 0"
+            else:
+                note += "\n双极输出，偏置关闭，需核对极性" if bipolar else "\n对照档，保留共同直流偏置"
+            self.xy_note.setText(note)
         if hermf:
             effective = motion.effective_gains()
             limited = effective != motion.gains
@@ -789,7 +814,7 @@ class MicroClusterManualControlGUI(QMainWindow):
         """更新 a0-a5 当前输出电流显示。"""
         for i, value in enumerate(currents):
             if i < len(self.current_labels):
-                self.current_labels[i].setText(f"a{i}: {int(value):02d}")
+                self.current_labels[i].setText(f"a{i}: {int(value):+03d}")
 
     def log(self, text):
         """追加日志，并限制最大行数。"""
@@ -913,6 +938,8 @@ class MicroClusterManualControlGUI(QMainWindow):
             "ramp_stop": "缓停止",
         }
         mode_text = mode_names.get(self.motion_mode, self.motion_mode)
+        self.bias_current_spin.setEnabled(self.shape_combo.currentData() != "xy_bipolar"
+                                          or self.motion_mode == "rotate_translate")
 
         if self.motion_mode == "translate":
             direction_text = self.angle_to_name(self.translation_angle_deg)
