@@ -1,5 +1,6 @@
 """Offline tests. No hardware, camera or live serial ports are opened."""
 import csv
+from dataclasses import replace
 import math
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ import cv2
 import numpy as np
 from PySide6.QtWidgets import QApplication
 from micro_swarm_manual_control_gui import MicroClusterManualControlGUI
-from swarm_control import (CENTER_MT_PER_A, DIRECTIONS, Motion, ZERO, encode,
+from swarm_control import (CENTER_MT_PER_A, Motion, ZERO, encode,
                            limit_step, rotation_vector, target_currents)
 
 
@@ -34,31 +35,37 @@ class FakePort:
 
 
 class WaveformTests(unittest.TestCase):
-    def test_center_xy_direction_and_offset_control(self):
-        ac = Motion(mode="rotate", shape="xy_bipolar", bias=99)
-        dc = Motion(mode="rotate", shape="xy_offset")
+    def test_default_is_xy_bipolar(self):
+        ac = Motion(mode="rotate")
+        self.assertEqual(ac.shape, "xy_bipolar")
         for deg in range(360):
             a = math.radians(deg)
             cmd = np.array(target_currents(ac, a))
             self.assertTrue(np.all(cmd[:3] == -cmd[3:]))
             self.assertEqual(sum(cmd[:3]), 0)
             self.assertLessEqual(abs(cmd).max(), 15)
-            np.testing.assert_array_equal(target_currents(dc, a), 20 + cmd)
             b = cmd @ CENTER_MT_PER_A * (2 / 99)
             self.assertLess(abs(b[2]), 0.001)
             self.assertLess(np.linalg.norm(b[:2] - 8.583 * np.array([math.cos(a), math.sin(a)])), 0.45)
 
+    def test_removed_shapes_do_not_drive(self):
+        for shape in ("circle", "xy_offset", "unknown"):
+            with self.assertRaises(ValueError):
+                target_currents(Motion(mode="rotate", shape=shape), 0)
+
     def test_signed_limit_and_xy_extremes(self):
         self.assertEqual(limit_step((-30, 30), (-40, 40), 12, 9), (-12, 12))
         self.assertEqual(limit_step((-15, 15), (15, -15), 50, 9), (-6, 6))
-        for shape in ("xy_offset", "xy_bipolar"):
+        for shape in ("xy_bipolar", "ellipse", "HeRMF"):
             for maximum in (0, 1, 5, 20, 50, 99):
                 for amplitude in (0, 1, 3, 30, 99):
-                    m = Motion(mode="rotate", shape=shape, maximum=maximum, amplitude=amplitude)
+                    m = Motion(mode="rotate", shape=shape, maximum=maximum,
+                               amplitude=amplitude, ratio=0.35, axis=30, gains=(0, 0.8, 3))
                     for i in range(120):
                         u = target_currents(m, math.tau*i/120)
                         self.assertLessEqual(max(u), maximum)
-                        self.assertGreaterEqual(min(u), -maximum if shape == "xy_bipolar" else 0)
+                        self.assertGreaterEqual(min(u), -maximum)
+                        self.assertEqual(u[:3], tuple(-v for v in u[3:]))
 
     def test_hermf_unity_equals_circle_and_ignores_ellipse(self):
         circular = Motion(mode="rotate")
@@ -67,7 +74,7 @@ class WaveformTests(unittest.TestCase):
             phase = math.radians(i)
             self.assertEqual(target_currents(circular, phase), target_currents(hermf, phase))
 
-    def test_independent_pairs_preserve_dc_phase_and_other_channels(self):
+    def test_independent_pairs_preserve_phase_and_other_channels(self):
         for k, pair in enumerate(((0, 3), (2, 5), (4, 1))):
             gains = [1.0, 1.0, 1.0]
             gains[k] = 1.2
@@ -77,24 +84,54 @@ class WaveformTests(unittest.TestCase):
                 ref = target_currents(Motion(mode="rotate"), phase)
                 out = target_currents(m, phase)
                 for ch, value in enumerate(out):
-                    dx, dy = DIRECTIONS[ch]
                     if ch in pair:
-                        self.assertAlmostEqual(value, 20 + 18 * (dx * math.cos(phase)
-                                                                + dy * math.sin(phase)), delta=0.501)
+                        self.assertAlmostEqual(value, 1.2 * ref[ch], delta=1.4)
                     else:
                         self.assertEqual(value, ref[ch])
-                self.assertLessEqual(abs(out[pair[0]] + out[pair[1]] - 40), 1)
+                self.assertEqual(out[pair[0]], -out[pair[1]])
 
     def test_hermf_headroom(self):
         m = Motion(mode="rotate", shape="HeRMF", gains=(2, 0, 1))
-        self.assertEqual(m.effective_gains(), (4/3, 0, 1))
+        self.assertEqual(m.effective_gains(), (2, 0, 1))
         for i in range(100):
             values = target_currents(m, i / 10)
-            self.assertEqual((values[2], values[5]), (20, 20))
-            self.assertTrue(all(0 <= v <= 40 for v in values))
-        m = Motion(mode="rotate", shape="HeRMF", gains=(3, 2, 1), maximum=18)
-        self.assertEqual(m.effective_gains(), (1, 1, 1))
-        self.assertTrue(all(0 <= v <= 18 for i in range(100) for v in target_currents(m, i)))
+            self.assertEqual((values[2], values[5]), (0, 0))
+            self.assertTrue(all(abs(v) <= 30 for v in values))
+        m = replace(m, gains=(3, 2, 1), maximum=18)
+        self.assertEqual(m.effective_gains(), (1.2, 1.2, 1))
+        self.assertTrue(all(abs(v) <= 18 for i in range(100) for v in target_currents(m, i)))
+        self.assertEqual(target_currents(replace(m, gains=(0, 0, 0)), 0), ZERO)
+
+    def test_all_rotations_reversing_half_cycle_and_steering(self):
+        for shape in ("xy_bipolar", "ellipse", "HeRMF"):
+            pure = Motion(mode="rotate", shape=shape, ratio=0.45, axis=37,
+                          gains=(1.5, 0.7, 1.0))
+            for angle in (0, 90, 180, 270):
+                combo = replace(pure, mode="rotate_translate", angle=angle, overlay=35)
+                samples = []
+                for i in range(180):
+                    phase = math.radians(i)
+                    base = target_currents(pure, phase)
+                    self.assertEqual(target_currents(replace(combo, overlay=0), phase), base)
+                    cmd = target_currents(combo, phase)
+                    samples.append(cmd)
+                    self.assertEqual(tuple(x-y for x, y in zip(cmd[:3], cmd[3:])),
+                                     tuple(2*x for x in base[:3]))
+                    for m in (pure, combo):
+                        self.assertEqual(target_currents(m, phase + math.pi),
+                                         tuple(-v for v in target_currents(m, phase)))
+                self.assertTrue(any(sum(row[:3]) != -sum(row[3:]) for row in samples))
+                self.assertEqual(target_currents(replace(combo, amplitude=0), 0), ZERO)
+
+    def test_combined_limits(self):
+        for maximum in (0, 1, 18, 50, 99):
+            for pct in (0, 10, 75, 99):
+                m = Motion(mode="rotate_translate", shape="HeRMF", gains=(0, 3, 1),
+                           maximum=maximum, overlay=pct, amplitude=99, angle=90)
+                for i in range(120):
+                    cmd = target_currents(m, i / 10)
+                    self.assertEqual((cmd[0], cmd[3]), (0, 0))
+                    self.assertLessEqual(max(map(abs, cmd)), maximum)
 
     def test_frame(self):
         self.assertEqual(encode(ZERO), b"a0:+00,a1:+00,a2:+00,a3:+00,a4:+00,a5:+00\r\n")
@@ -113,20 +150,22 @@ class WaveformTests(unittest.TestCase):
                 x, y = rotation_vector(phase, 1, angle)
                 self.assertAlmostEqual(x, math.cos(phase))
                 self.assertAlmostEqual(y, math.sin(phase))
-                m = Motion(mode="rotate", ratio=0.6, axis=angle)
+                m = Motion(mode="rotate", shape="ellipse", ratio=0.6, axis=angle)
                 currents = target_currents(m, phase)
-                # Reconstruct the commanded vector using the six coil directions.
-                x, y = (sum(i * d[k] for i, d in zip(currents, DIRECTIONS)) for k in range(2))
+                x, y, z = np.array(currents) @ CENTER_MT_PER_A * (2/99)
+                self.assertLess(abs(z), 0.001)
                 self.assertAlmostEqual(x * math.cos(a) + y * math.sin(a),
-                                       45 * math.cos(phase - a), delta=2)
+                                       8.583 * math.cos(phase - a), delta=0.45)
                 self.assertAlmostEqual(y * math.cos(a) - x * math.sin(a),
-                                       27 * math.sin(phase - a), delta=2)
+                                       8.583 * 0.6 * math.sin(phase - a), delta=0.45)
+                self.assertEqual(target_currents(replace(m, ratio=1), phase),
+                                 target_currents(Motion(mode="rotate"), phase))
 
     def test_10hz_at_200_updates_per_second(self):
         for ratio in (1, 0.7):
-            m = Motion(mode="rotate", frequency=10, period=0.005, ratio=ratio, axis=35)
+            m = Motion(mode="rotate", shape="ellipse", frequency=10, period=0.005, ratio=ratio, axis=35)
             frames = [target_currents(m, i * math.tau * m.frequency * m.period) for i in range(21)]
-            self.assertTrue(all(5 <= v <= 35 for frame in frames for v in frame))
+            self.assertTrue(all(-15 <= v <= 15 for frame in frames for v in frame))
             self.assertLessEqual(max(abs(x-y) for a, b in zip(frames, frames[1:])
                                      for x, y in zip(a, b)), m.delta)
 
@@ -136,9 +175,9 @@ class WaveformTests(unittest.TestCase):
         self.assertEqual(target_currents(Motion(mode="translate", angle=30), 0),
                          (0, 0, 0, 0, 30, 0))
         for mode in ("rotate", "rotate_translate", "translate"):
-            m = Motion(mode=mode, amplitude=80, bias=7, maximum=18)
+            m = Motion(mode=mode, amplitude=80, maximum=18)
             for i in range(90):
-                self.assertTrue(all(0 <= v <= 18 for v in target_currents(m, i / 10)))
+                self.assertTrue(all(abs(v) <= 18 for v in target_currents(m, i / 10)))
 
 
 class InterfaceTests(unittest.TestCase):
@@ -202,8 +241,9 @@ class InterfaceTests(unittest.TestCase):
 
     def test_model_xy_signed_wire_ramp_and_log(self):
         w = self.w
-        w.shape_combo.setCurrentIndex(w.shape_combo.findData("xy_bipolar"))
-        self.assertFalse(w.bias_current_spin.isEnabled())
+        self.assertEqual([w.shape_combo.itemData(i) for i in range(w.shape_combo.count())],
+                         ["xy_bipolar", "ellipse", "HeRMF"])
+        self.assertFalse(hasattr(w, "bias_current_spin"))
         w.rate_combo.setCurrentIndex(w.rate_combo.findText("100 Hz"))
         w.frequency_spin.setValue(8)
         self.assertIn("12.5", w.xy_note.text())
@@ -223,12 +263,35 @@ class InterfaceTests(unittest.TestCase):
             rows = [r for r in csv.DictReader(f) if r["event"] == "command"]
         self.assertTrue(any(min(int(r[f"a{i}"]) for i in range(6)) < 0 for r in rows))
         self.assertTrue(all(r["shape"] == "xy_bipolar" and r["bias"] == "0" for r in rows))
-        w.shape_combo.setCurrentIndex(w.shape_combo.findData("xy_offset"))
-        self.assertTrue(w.bias_current_spin.isEnabled())
+        w.shape_combo.setCurrentIndex(w.shape_combo.findData("ellipse"))
         w.frequency_spin.setValue(20)
         self.assertIn("受限", w.xy_note.text())
         w.rate_combo.setCurrentIndex(0)
         self.assertIn("混叠", w.xy_note.text())
+
+    def test_signed_wire_in_every_shape_and_combined_log(self):
+        w = self.w
+        w.rate_combo.setCurrentIndex(w.rate_combo.findText("200 Hz"))
+        path = self.start_video()
+        for mode in ("rotate", "rotate_translate"):
+            for shape in ("xy_bipolar", "ellipse", "HeRMF"):
+                w.shape_combo.setCurrentIndex(w.shape_combo.findData(shape))
+                w.start_motion(mode)
+                self.wait_for(lambda: b":-" in self.port.frames[-1])
+                self.assertIn("XY双极", w.get_recording_motion_text())
+                w.update_camera_frame()
+                w.emergency_stop()
+                self.assertEqual(self.port.frames[-1], encode(ZERO))
+        w.stop_recording()
+        with path.with_suffix(".csv").open(encoding="utf-8-sig") as f:
+            rows = [r for r in csv.DictReader(f) if r["kind"] == "command" and r["mode"] != "idle"]
+        self.assertEqual(len({(r["shape"], r["mode"]) for r in rows}), 6)
+        for row in rows:
+            self.assertEqual(row["bias"], "0")
+            self.assertEqual(row["rotation_drive"], "xy_bipolar")
+            u = [int(row[f"a{i}"]) for i in range(6)]
+            self.assertLess(min(u), 0)
+            self.assertGreater(max(u), 0)
 
     def test_ramp_and_pulse_stop(self):
         w = self.w
@@ -299,6 +362,7 @@ class InterfaceTests(unittest.TestCase):
         w.ratio_spin.setValue(0.63)
         w.update_camera_frame()
         w.shape_combo.setCurrentIndex(2)
+        w.max_current_spin.setValue(20)
         w.gain_spins[0].setValue(1.5)
         w.gain_spins[1].setValue(0.8)
         self.assertIn("1.333/0.800/1.000", w.get_recording_motion_text())

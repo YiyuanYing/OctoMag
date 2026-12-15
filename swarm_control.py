@@ -32,7 +32,7 @@ CENTER_MT_PER_A = np.array([
     [ 0.000088208, -9.441499757,  6.676265341],
     [ 8.176622744,  4.720885498,  6.676115427],
 ])
-MODEL_SHAPES = ("xy_offset", "xy_bipolar")
+ROTATION_MODES = ("rotate", "rotate_translate")
 # Enforce opposing AC commands on a0/a3, a1/a4, a2/a5. Invert the three
 # differential responses once for [cos(phi), sin(phi), 0], then normalize
 # by a single constant over the whole turn. No phase-dependent rescaling.
@@ -47,12 +47,11 @@ class Motion:
     frequency: float = 1.0
     clockwise: bool = False
     amplitude: int = 30
-    bias: int = 5
     ratio: float = 1.0  # minor / major
     axis: float = 0.0
     translation: int = 30
     angle: float = 0.0
-    overlay: int = 10
+    overlay: int = 10  # percentage of AC redistributed within each pair
     pulse: int = 30
     coil: int = 0
     maximum: int = DEFAULT_LIMIT
@@ -60,18 +59,31 @@ class Motion:
     ramp_up: float = 0.0
     ramp_down: float = 0.0
     period: float = DEFAULT_PERIOD
-    shape: str = "circle"
+    shape: str = "xy_bipolar"
     gains: tuple = UNIT_GAINS
 
+    @property
+    def steering_pct(self):
+        if self.mode != "rotate_translate":
+            return 0
+        return min(99, max(0, self.overlay))
+
+    @property
+    def pair_limit(self):
+        # Reserve headroom before rotation, so steering never clips a sine peak.
+        return max(0, self.maximum * 100 // (100 + self.steering_pct))
+
+    @property
+    def peak(self):
+        return max(0, min(self.amplitude // 2, self.pair_limit))
+
     def effective_gains(self):
-        """Limit the AC swing symmetrically, without changing other pairs or DC."""
+        """Cap each pair's AC amplitude independently."""
         if self.shape != "HeRMF":
             return UNIT_GAINS
-        span = min(self.amplitude, self.maximum - self.bias)
-        if span <= 0:
+        if not self.peak:
             return (0.0,) * 3
-        center = self.bias + span / 2
-        limit = 2 * min(center, self.maximum - center) / span
+        limit = self.pair_limit / self.peak
         return tuple(min(limit, max(0, g)) for g in self.gains)
 
 
@@ -85,28 +97,47 @@ def rotation_vector(phase, ratio, axis):
             u * math.sin(a) + v * math.cos(a))
 
 
-def xy_limits(m):
-    """Peak AC and common DC in command units. Use whole symmetric steps."""
-    if m.shape == "xy_bipolar":
-        return min(m.amplitude // 2, m.maximum), 0
-    peak = max(0, min(m.amplitude, m.maximum - m.bias) // 2)
-    return peak, m.bias + peak if peak else 0
-
-
 def xy_currents(m, phase):
-    peak, center = xy_limits(m)
-    if peak <= 0:
+    """Signed, zero-mean rotation in the reference model's XY plane."""
+    if m.shape not in ("xy_bipolar", "ellipse", "HeRMF"):
+        raise ValueError(f"Unsupported rotation shape: {m.shape}")
+    peak = m.peak
+    if not peak:
         return ZERO
-    x, y = math.cos(phase), math.sin(phase)
+    if m.shape == "ellipse" and m.ratio != 1:
+        x, y = rotation_vector(phase, m.ratio, m.axis)
+    else:
+        x, y = math.cos(phase), math.sin(phase)
     raw = [peak * (a*x + b*y) for a, b in _XY_WEIGHTS]
     ac = [round(v) for v in raw]
-    # The three pairs have nearly equal axial response. Balance integer rounding
-    # to avoid adding a one-command Z ripple to the nominal planar field.
+    # Balance before changing gains. Rebalancing afterwards would undo the
+    # requested asymmetry and leak a CP change into the other two pairs.
     residual = sum(ac)
     if residual:
         i = min(range(3), key=lambda j: (raw[j] - ac[j]) * residual)
         ac[i] -= residual
-    return tuple(center + v for v in ac) + tuple(center - v for v in ac)
+    if m.shape == "HeRMF":
+        for pair, gain in zip(COIL_PAIRS, m.effective_gains()):
+            i = min(pair)  # CP1, CP2, CP3 correspond to rows 0, 2, 1.
+            if gain != 1:
+                ac[i] = round(raw[i] * gain)
+
+    if not m.steering_pct:
+        return tuple(ac) + tuple(-v for v in ac)
+
+    # The first three coils pull opposite to their XY field directions.
+    # Add the same AC term to both members: (v+d, -v+d). This keeps the
+    # differential field, biases the gradient and introduces no DC current.
+    phi = math.radians(m.angle)
+    dx, dy = math.cos(phi), math.sin(phi)
+    steer = []
+    for v, (a, b) in zip(ac, _XY_WEIGHTS):
+        d = round(-v * (m.steering_pct / 100) * (a*dx + b*dy))
+        # At high percentages, rounding must not silence the weaker coil.
+        bound = max(0, abs(v) - 1)
+        steer.append(max(-bound, min(bound, d)))
+    return (tuple(v + d for v, d in zip(ac, steer))
+            + tuple(-v + d for v, d in zip(ac, steer)))
 
 
 def limit_step(previous, target, maximum, delta, scale=1.0):
@@ -118,47 +149,22 @@ def limit_step(previous, target, maximum, delta, scale=1.0):
 def target_currents(m, phase):
     if m.mode == "pulse":
         return tuple(min(m.pulse, m.maximum) if i == m.coil else 0 for i in range(6))
-    if m.mode == "rotate":
-        if m.shape in MODEL_SHAPES:
-            return xy_currents(m, phase)
-        span = min(m.amplitude, m.maximum - m.bias)
-        if span <= 0:
-            return ZERO
-        if m.shape == "HeRMF":
-            # Equal gains reproduce the circle, independent of saved ellipse settings.
-            x, y = rotation_vector(phase, 1, 0)
-            currents = [0] * 6
-            for pair, gain in zip(COIL_PAIRS, m.effective_gains()):
-                for i in pair:
-                    dx, dy = DIRECTIONS[i]
-                    currents[i] = round(m.bias + span * (1 + gain * (x * dx + y * dy)) / 2)
-            return tuple(currents)
-        x, y = rotation_vector(phase, m.ratio, m.axis)
-        # Fixed scale: normalizing by the instantaneous largest projection
-        # would modulate the radius and distort the requested ellipse.
-        return tuple(round(m.bias + span * (1 + x * dx + y * dy) / 2)
-                     for dx, dy in DIRECTIONS)
-
-    # Preserve the existing normalized mappings for translation and overlay.
-    phi = math.radians(m.angle)
-    x, y = math.cos(phi), math.sin(phi)
-    if m.mode == "translate":
-        indices, bias, peak = (0, 2, 4), 0, min(m.translation, m.maximum)
-    elif m.mode == "rotate_translate":
-        x = m.amplitude * math.cos(phase) + m.overlay * x
-        y = m.amplitude * math.sin(phase) + m.overlay * y
-        indices, bias = range(6), m.bias
-        peak = min(round(math.hypot(x, y)), m.maximum - bias)
-        phi = math.atan2(y, x)
-        x, y = math.cos(phi), math.sin(phi)
-    else:
+    if m.mode in ROTATION_MODES:
+        return xy_currents(m, phase)
+    if m.mode != "translate":
         return ZERO
+
+    # Standalone translation retains its existing three-coil mapping.
+    peak = min(m.translation, m.maximum)
     if peak <= 0:
         return ZERO
+    indices = (0, 2, 4)
+    phi = math.radians(m.angle)
+    x, y = math.cos(phi), math.sin(phi)
     projections = [x * dx + y * dy for dx, dy in DIRECTIONS]
     low = min(projections[i] for i in indices)
     span = max(projections[i] for i in indices) - low
-    return tuple(round(bias + peak * (p - low) / span) if i in indices else 0
+    return tuple(round(peak * (p - low) / span) if i in indices else 0
                  for i, p in enumerate(projections))
 
 

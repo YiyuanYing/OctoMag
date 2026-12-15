@@ -12,7 +12,7 @@ COLUMNS = (
     "cp1", "cp2", "cp3", "cp1_limited", "cp2_limited", "cp3_limited",
     "ellipse_ratio", "axis_deg", "angle_deg", "translation", "overlay", "pulse_coil",
     "pulse", "maximum", "delta", "ramp_up_s", "ramp_down_s", "target_hz", "write_hz",
-    "a0", "a1", "a2", "a3", "a4", "a5", "error",
+    "a0", "a1", "a2", "a3", "a4", "a5", "error", "rotation_drive",
 )
 
 
@@ -60,11 +60,12 @@ class RecordingLog:
             self._csv.writerow((
                 kind, event, frame, f"{frame / VIDEO_FPS:.6f}" if frame >= 0 else "",
                 f"{elapsed:.6f}", wall.isoformat(timespec="milliseconds"), output,
-                m.mode, m.shape, "CW" if m.clockwise else "CCW", m.frequency, m.amplitude, m.bias,
+                m.mode, m.shape, "CW" if m.clockwise else "CCW", m.frequency, m.amplitude, 0,  # legacy bias column
                 *m.gains, *m.effective_gains(), m.ratio, m.axis, m.angle, m.translation,
                 m.overlay, m.coil, m.pulse, m.maximum, m.delta, m.ramp_up, m.ramp_down,
                 round(1 / m.period, 3), round(rate, 2),
                 *(("",) * 6 if error else values), error or "",
+                "xy_bipolar" if m.mode in ("rotate", "rotate_translate") else "",
             ))
         self._file.flush()
         if self._overflow:

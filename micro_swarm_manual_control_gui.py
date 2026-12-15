@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 from recording_log import RecordingLog, VIDEO_FPS
 from swarm_control import (
     BAUD_RATE, CMD_MAX, COIL_PAIRS, DEFAULT_LIMIT, DEFAULT_PERIOD, FRAME_BYTES,
-    MAX_DELTA, MODEL_SHAPES, UNIT_GAINS, Controller, Motion, encode, xy_limits,
+    MAX_DELTA, ROTATION_MODES, UNIT_GAINS, Controller, Motion, encode,
 )
 
 
@@ -275,10 +275,6 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.rotation_amplitude_spin.setRange(0, CMD_MAX)
         self.rotation_amplitude_spin.setValue(30)
 
-        self.bias_current_spin = QSpinBox()
-        self.bias_current_spin.setRange(0, CMD_MAX)
-        self.bias_current_spin.setValue(5)
-
         self.max_current_spin = QSpinBox()
         self.max_current_spin.setRange(0, CMD_MAX)
         self.max_current_spin.setValue(DEFAULT_LIMIT)
@@ -293,23 +289,18 @@ class MicroClusterManualControlGUI(QMainWindow):
         layout.addWidget(stop_button, 0, 2)
         layout.addWidget(QLabel("频率"), 1, 0)
         layout.addWidget(self.frequency_spin, 1, 1, 1, 2)
-        self.amplitude_label = QLabel("长轴幅值")
-        layout.addWidget(self.amplitude_label, 2, 0)
+        layout.addWidget(QLabel("峰峰值"), 2, 0)
         layout.addWidget(self.rotation_amplitude_spin, 2, 1, 1, 2)
-        layout.addWidget(QLabel("偏置电流"), 3, 0)
-        layout.addWidget(self.bias_current_spin, 3, 1, 1, 2)
-        layout.addWidget(QLabel("最大电流"), 4, 0)
-        layout.addWidget(self.max_current_spin, 4, 1, 1, 2)
-        layout.addWidget(QLabel("每帧最大变化"), 5, 0)
-        layout.addWidget(self.max_delta_spin, 5, 1, 1, 2)
+        layout.addWidget(QLabel("最大绝对指令"), 3, 0)
+        layout.addWidget(self.max_current_spin, 3, 1, 1, 2)
+        layout.addWidget(QLabel("每帧最大变化"), 4, 0)
+        layout.addWidget(self.max_delta_spin, 4, 1, 1, 2)
 
         self.shape_combo = QComboBox()
-        self.shape_combo.addItem("圆形", "circle")
-        self.shape_combo.addItem("椭圆形", "ellipse")
-        self.shape_combo.addItem("HeRMF · 三对增益", "HeRMF")
-        self.shape_combo.addItem("XY正偏置 · 模型圆形", "xy_offset")
-        self.shape_combo.addItem("XY双极 · 模型圆形 ±", "xy_bipolar")
-        self.shape_combo.setToolTip("XY 两档按参考模型中心场配相。双极档使用负电流，需核实驱动器极性和通道顺序")
+        self.shape_combo.addItem("圆形 ±", "xy_bipolar")
+        self.shape_combo.addItem("椭圆形 ±", "ellipse")
+        self.shape_combo.addItem("HeRMF ± · 三对增益", "HeRMF")
+        self.shape_combo.setToolTip("所有旋转均按模型配相，使用正负指令。组合平动也沿用所选模式")
         self.ratio_spin = QDoubleSpinBox()
         self.ratio_spin.setRange(0.10, 1.00)
         self.ratio_spin.setSingleStep(0.05)
@@ -321,8 +312,8 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.axis_spin.setSingleStep(5)
         self.axis_spin.setSuffix("°")
         self.axis_spin.setToolTip("0° 沿 +X，90° 沿 +Y。长轴每 180° 重复")
-        layout.addWidget(QLabel("旋转模式"), 6, 0)
-        layout.addWidget(self.shape_combo, 6, 1, 1, 2)
+        layout.addWidget(QLabel("旋转模式"), 5, 0)
+        layout.addWidget(self.shape_combo, 5, 1, 1, 2)
         self.ellipse_panel = QWidget()
         ellipse = QGridLayout(self.ellipse_panel)
         ellipse.setContentsMargins(0, 0, 0, 0)
@@ -330,7 +321,7 @@ class MicroClusterManualControlGUI(QMainWindow):
         ellipse.addWidget(self.ratio_spin, 0, 1)
         ellipse.addWidget(QLabel("长轴方向"), 1, 0)
         ellipse.addWidget(self.axis_spin, 1, 1)
-        layout.addWidget(self.ellipse_panel, 7, 0, 1, 3)
+        layout.addWidget(self.ellipse_panel, 6, 0, 1, 3)
 
         self.gain_panel = QWidget()
         gains = QGridLayout(self.gain_panel)
@@ -343,7 +334,7 @@ class MicroClusterManualControlGUI(QMainWindow):
             spin.setValue(1.0)
             spin.setSingleStep(0.05)
             spin.setKeyboardTracking(False)
-            spin.setToolTip("只调交流幅值。0 倍仍保留直流中心，停止输出请按停止或急停")
+            spin.setToolTip("0 倍时该对目标归零，其余两对保持原增益")
             self.gain_spins.append(spin)
             gains.addWidget(QLabel(f"CP{i+1}  a{a}/a{b}"), 0, i)
             gains.addWidget(spin, 1, i)
@@ -353,11 +344,11 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.gain_note.setToolTip("按指令上下限对每对线圈单独限幅，每帧变化限制仍会影响输出")
         gains.addWidget(self.reset_gains_button, 2, 0)
         gains.addWidget(self.gain_note, 2, 1, 1, 2)
-        layout.addWidget(self.gain_panel, 8, 0, 1, 3)
+        layout.addWidget(self.gain_panel, 7, 0, 1, 3)
         self.xy_note = QLabel()
         self.xy_note.setWordWrap(True)
         self.xy_note.setMinimumWidth(260)
-        layout.addWidget(self.xy_note, 9, 0, 1, 3)
+        layout.addWidget(self.xy_note, 8, 0, 1, 3)
 
         return group
 
@@ -406,15 +397,20 @@ class MicroClusterManualControlGUI(QMainWindow):
         right_button.clicked.connect(lambda: self.set_rotate_translate(0))
 
         self.move_overlay_spin = QSpinBox()
-        self.move_overlay_spin.setRange(0, CMD_MAX)
+        self.move_overlay_spin.setRange(0, 99)
         self.move_overlay_spin.setValue(10)
+        self.move_overlay_spin.setSuffix(" %")
+        self.move_overlay_spin.setToolTip("在每对线圈内重新分配交流幅值。0% 等同纯旋转，实际移动方向需实测")
 
         layout.addWidget(forward_button, 0, 0)
         layout.addWidget(backward_button, 0, 1)
         layout.addWidget(left_button, 1, 0)
         layout.addWidget(right_button, 1, 1)
-        layout.addWidget(QLabel("平动叠加强度"), 2, 0)
+        layout.addWidget(QLabel("平动调幅比例"), 2, 0)
         layout.addWidget(self.move_overlay_spin, 2, 1)
+        self.combined_note = QLabel()
+        self.combined_note.setWordWrap(True)
+        layout.addWidget(self.combined_note, 3, 0, 1, 2)
 
         return group
 
@@ -580,7 +576,7 @@ class MicroClusterManualControlGUI(QMainWindow):
                     prefix = f"#{self.video_log.frame_index}  "
                     if error:
                         prefix += "串口故障  "
-                    elif motion.mode == "rotate" and motion.shape == "HeRMF":
+                    elif motion.mode in ROTATION_MODES and motion.shape == "HeRMF":
                         if motion.effective_gains() != motion.gains:
                             prefix += "限幅  "
                     self.video_writer.write(self.draw_recording_motion_overlay(frame, prefix))
@@ -686,14 +682,10 @@ class MicroClusterManualControlGUI(QMainWindow):
         shape = self.shape_combo.currentData()
         ellipse = shape == "ellipse"
         hermf = shape == "HeRMF"
-        model_xy = shape in MODEL_SHAPES
-        bipolar = shape == "xy_bipolar"
-        self.ellipse_panel.setVisible(not hermf and not model_xy)
+        self.ellipse_panel.setVisible(ellipse)
         self.gain_panel.setVisible(hermf)
-        self.xy_note.setVisible(model_xy)
         self.ratio_spin.setEnabled(ellipse)
         self.axis_spin.setEnabled(ellipse)
-        self.amplitude_label.setText("峰峰值" if model_xy else ("基础幅值" if hermf else "长轴幅值"))
         smooth = self.is_ramp_enabled()
         motion = Motion(
             shape=shape,
@@ -701,7 +693,6 @@ class MicroClusterManualControlGUI(QMainWindow):
             mode=self.motion_mode, frequency=self.frequency_spin.value(),
             clockwise=self.rotate_direction == "CW",
             amplitude=self.rotation_amplitude_spin.value(),
-            bias=0 if bipolar and self.motion_mode != "rotate_translate" else self.bias_current_spin.value(),
             ratio=self.ratio_spin.value() if ellipse else 1.0,
             axis=self.axis_spin.value() if ellipse else 0.0,
             translation=self.translation_current_spin.value(),
@@ -712,31 +703,35 @@ class MicroClusterManualControlGUI(QMainWindow):
             ramp_up=self.ramp_start_time_spin.value() if smooth else 0.0,
             ramp_down=self.ramp_stop_time_spin.value() if smooth else 0.0,
         )
-        if model_xy:
-            peak, center = xy_limits(motion)
-            samples = 1 / (motion.frequency * motion.period)
-            note = f"模型 XY · {center-peak:+d} 至 {center+peak:+d} · 约 {samples:.1f} 帧/圈"
-            if samples <= 2:
-                note += "\n采样混叠，旋转方向无法保证"
-            elif 2 * peak * math.sin(math.pi / samples) > motion.delta:
-                note += "\n每帧变化量可能受限，波形会失真"
-            elif not peak:
-                note += "\n有效峰值为 0"
-            else:
-                note += "\n双极输出，偏置关闭，需核对极性" if bipolar else "\n对照档，保留共同直流偏置"
-            self.xy_note.setText(note)
+        effective = motion.effective_gains()
+        peak = round(motion.peak * max(effective))
+        peak += round(peak * (motion.steering_pct / 100))
+        samples = 1 / (motion.frequency * motion.period)
+        note = f"双极上限 ±{peak} · 约 {samples:.1f} 帧/圈"
+        if not peak:
+            note += "\n有效峰值为 0"
+        elif samples <= 2:
+            note += "\n采样混叠，旋转方向无法保证"
+        elif 2 * peak * math.sin(math.pi / samples) > motion.delta:
+            note += "\n每帧变化量可能受限，波形会失真"
+        elif hermf and len(set(effective)) > 1:
+            note += "\n不等增益可能产生垂直场分量"
+        self.xy_note.setText(note)
+        combined = f"{self.shape_combo.currentText()}  ·  {motion.frequency:g} Hz  ·  峰峰值 {motion.amplitude}"
+        if motion.mode == "rotate_translate":
+            combined += "\n" + note
+        self.combined_note.setText(combined)
         if hermf:
-            effective = motion.effective_gains()
             limited = effective != motion.gains
             self.gain_note.setText("限幅 " + " / ".join(f"{g:.3f}" for g in effective)
-                                   if limited else "交流增益 · 直流中心不变")
+                                   if limited else "双极交流 · 0 倍关闭该对")
             self.gain_note.setStyleSheet("color: #e58625; font-weight: bold" if limited else "")
             self.display_gains = effective
         self.controller.set_motion(motion, start=start, event=event)
         self.update_mode_display()
 
     def log_shape_change(self, index):
-        if self.motion_mode == "rotate":
+        if self.motion_mode in ROTATION_MODES:
             self.log(self.get_recording_motion_text())
 
     def start_motion(self, mode):
@@ -863,14 +858,13 @@ class MicroClusterManualControlGUI(QMainWindow):
         """生成写入录像画面的当前运动模式文字。"""
         if self.motion_mode == "translate":
             return f"{self.angle_to_recording_name(self.translation_angle_deg)}平动"
-        if self.motion_mode == "rotate":
-            rotate_text = "顺时针" if self.rotate_direction == "CW" else "逆时针"
+        if self.motion_mode in ROTATION_MODES:
+            direction = "顺时针" if self.rotate_direction == "CW" else "逆时针"
             shape = self.shape_combo.currentText().split()[0]
-            return f"{shape}{rotate_text}  {self.frequency_spin.value():g} Hz{self.rotation_detail()}"
-        if self.motion_mode == "rotate_translate":
-            rotate_text = "顺时针" if self.rotate_direction == "CW" else "逆时针"
-            translate_text = self.angle_to_recording_name(self.rotate_translate_angle_deg)
-            return f"{rotate_text}旋转 + {translate_text}平动"
+            text = f"XY双极{shape}{direction}  {self.frequency_spin.value():g} Hz{self.rotation_detail()}"
+            if self.motion_mode == "rotate_translate":
+                text += f" + {self.angle_to_recording_name(self.rotate_translate_angle_deg)} {self.move_overlay_spin.value()}%"
+            return text
         if self.motion_mode == "pulse":
             return f"a{self.pulse_coil_index} 点动"
         if self.motion_mode == "ramp_stop":
@@ -933,13 +927,11 @@ class MicroClusterManualControlGUI(QMainWindow):
             "idle": "停止 / Idle",
             "translate": "平动",
             "rotate": self.shape_combo.currentText().split()[0] + "旋转",
-            "rotate_translate": "旋转 + 平动",
+            "rotate_translate": self.shape_combo.currentText().split()[0] + "旋转 + 平动",
             "pulse": "单线圈点动",
             "ramp_stop": "缓停止",
         }
         mode_text = mode_names.get(self.motion_mode, self.motion_mode)
-        self.bias_current_spin.setEnabled(self.shape_combo.currentData() != "xy_bipolar"
-                                          or self.motion_mode == "rotate_translate")
 
         if self.motion_mode == "translate":
             direction_text = self.angle_to_name(self.translation_angle_deg)
@@ -948,7 +940,7 @@ class MicroClusterManualControlGUI(QMainWindow):
             direction_text += self.rotation_detail()
         elif self.motion_mode == "rotate_translate":
             rotate_text = "顺时针" if self.rotate_direction == "CW" else "逆时针"
-            direction_text = f"{rotate_text} + {self.angle_to_name(self.rotate_translate_angle_deg)}"
+            direction_text = f"{rotate_text}{self.rotation_detail()} + {self.angle_to_name(self.rotate_translate_angle_deg)}"
         elif self.motion_mode == "pulse":
             direction_text = f"a{self.pulse_coil_index} 点动"
         elif self.motion_mode == "ramp_stop":
