@@ -7,3 +7,4 @@ __pycache__/
 **/*.avi
 video_*.csv
 /dipole-pid-control
+/pwm_double20230915DC6output

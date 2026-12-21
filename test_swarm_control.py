@@ -14,8 +14,8 @@ import cv2
 import numpy as np
 from PySide6.QtWidgets import QApplication
 from micro_swarm_manual_control_gui import MicroClusterManualControlGUI
-from swarm_control import (CENTER_MT_PER_A, Motion, STOP_FRAMES, ZERO, encode,
-                           limit_step, rotation_vector, target_currents)
+from swarm_control import (BOARD_RESET, BOOT_OFF, CENTER_MT_PER_A, Motion, STOP_FRAMES, ZERO,
+                           _PAIR_BZ_GRADIENT, encode, limit_step, rotation_vector, target_currents)
 
 
 class FakePort:
@@ -24,6 +24,18 @@ class FakePort:
         self.closed = False
         self.short_write = False
         self.out_waiting = 0
+        self.reply = b""
+
+    @property
+    def in_waiting(self):
+        return len(self.reply)
+
+    def reset_input_buffer(self):
+        self.reply = b""
+
+    def read(self, n):
+        result, self.reply = self.reply[:n], self.reply[n:]
+        return result
 
     def write(self, frame):
         if self.closed:
@@ -170,15 +182,74 @@ class WaveformTests(unittest.TestCase):
             self.assertLessEqual(max(abs(x-y) for a, b in zip(frames, frames[1:])
                                      for x, y in zip(a, b)), m.delta)
 
+    def test_signed_translation_pull_reverses_with_fixed_bias(self):
+        m = Motion(mode="translate", translation=30)
+        for angle in range(0, 180, 15):
+            forward = np.array(target_currents(replace(m, angle=angle), 0))
+            reverse = np.array(target_currents(replace(m, angle=angle+180), 0))
+            self.assertLess(min(forward), 0)
+            self.assertGreater(max(forward), 0)
+            self.assertTrue(np.array_equal(forward[:3] - forward[3:],
+                                           reverse[:3] - reverse[3:]))
+            self.assertTrue(np.array_equal(forward[:3] + forward[3:],
+                                           -(reverse[:3] + reverse[3:])))
+            gradient = _PAIR_BZ_GRADIENT @ ((forward[:3] + forward[3:]) / 2)
+            theta = math.radians(angle)
+            projected = gradient @ [math.cos(theta), math.sin(theta)]
+            self.assertGreater(projected / np.linalg.norm(gradient), math.cos(math.radians(5)))
+        self.assertEqual(target_currents(replace(m, translation=0), 0), ZERO)
+
     def test_other_modes_and_limits(self):
         self.assertEqual(target_currents(Motion(mode="pulse", coil=3, maximum=12), 0),
                          (0, 0, 0, 12, 0, 0))
-        self.assertEqual(target_currents(Motion(mode="translate", angle=30), 0),
-                         (0, 0, 0, 0, 30, 0))
         for mode in ("rotate", "rotate_translate", "translate"):
             m = Motion(mode=mode, amplitude=80, maximum=18)
             for i in range(90):
                 self.assertTrue(all(abs(v) <= 18 for v in target_currents(m, i / 10)))
+
+
+class PaperControlTests(unittest.TestCase):
+    def test_paper_rotation_phase_and_bipolar_pairs(self):
+        m = Motion(mode="paper", shape="paper_rmf", amplitude=36)
+        for deg in range(360):
+            phi = math.radians(deg)
+            cmd = target_currents(m, phi)
+            self.assertEqual(cmd[:3], tuple(-v for v in cmd[3:]))
+            self.assertEqual(cmd, tuple(-v for v in target_currents(m, phi + math.pi)))
+            # Check the local field direction independently of the drive phases.
+            field = np.array(cmd) @ CENTER_MT_PER_A
+            np.testing.assert_allclose(field / np.linalg.norm(field),
+                                       (math.cos(phi), math.sin(phi), 0), atol=0.04)
+
+    def test_paper_boost_targets_only_selected_pair(self):
+        m = Motion(mode="paper", shape="paper_hermf", amplitude=36)
+        for i, pair in enumerate(((0, 3), (2, 5), (4, 1))):
+            for strength, peak in ((4, 24), (4.5, 27), (5, 30)):
+                gains = tuple(strength / 3 if j == i else 1 for j in range(3))
+                boosted = replace(m, gains=gains, angle=120, overlay=99, ratio=0.1)
+                frames = [target_currents(boosted, math.radians(a)) for a in range(360)]
+                self.assertEqual(np.max(np.abs(frames), axis=0).tolist(),
+                                 [peak if j in pair else 18 for j in range(6)])
+                for a, cmd in enumerate(frames):
+                    base = target_currents(m, math.radians(a))
+                    self.assertEqual(cmd[pair[0]], -cmd[pair[1]])
+                    self.assertTrue(all(cmd[j] == base[j] for j in range(6) if j not in pair))
+
+    def test_common_scaling_and_step_limit(self):
+        m = Motion(mode="paper", shape="paper_hermf", amplitude=80, maximum=50,
+                   gains=(1.5, 1, 1))
+        np.testing.assert_allclose(m.effective_gains(), (1.25, 5/6, 5/6))
+        for zero in (replace(m, maximum=0), replace(m, amplitude=1)):
+            self.assertEqual(target_currents(zero, 0), ZERO)
+        for maximum in (1, 17, 50, 99):
+            motion = replace(m, maximum=maximum)
+            previous = ZERO
+            for i in range(100):
+                t = target_currents(motion, i * 0.25)
+                self.assertLessEqual(max(map(abs, t)), maximum)
+                cmd = limit_step(previous, t, maximum, 9)
+                self.assertTrue(all(abs(a-b) <= 9 for a, b in zip(previous, cmd)))
+                previous = cmd
 
 
 class InterfaceTests(unittest.TestCase):
@@ -222,6 +293,71 @@ class InterfaceTests(unittest.TestCase):
         w.disconnect_serial()
         self.assertEqual(self.port.frames[-1], zero)
         self.assertTrue(all(len(frame) == 43 for frame in self.port.frames))
+
+    def test_paper_tab_isolated_live_switch_and_interlock(self):
+        w = self.w
+        w.shape_combo.setCurrentIndex(w.shape_combo.findData("HeRMF"))
+        w.gain_spins[1].setValue(1.6)
+        w.move_overlay_spin.setValue(50)
+        w.frequency_spin.setValue(2)
+        w.paper_frequency.setValue(3)
+        w.paper_pair.setCurrentIndex(2)
+        w.apply_paper_preset(4.5)
+        self.assertEqual(w.controller.status()[0], "idle")
+        w.paper_cw.click()
+        self.wait_for(lambda: self.port.frames[-1] != encode(ZERO))
+        start = w.controller._start
+        self.assertTrue(w.controller._motion.clockwise)
+        self.assertEqual(w.controller._motion.gains, (1, 1, 1.5))
+        self.assertEqual(w.controller._motion.overlay, 0)
+        self.assertIn("3/3/4.5", w.get_recording_motion_text())
+        w.paper_equal.click()
+        self.assertEqual(w.controller._motion.shape, "paper_rmf")
+        self.assertEqual(w.controller._start, start)
+        w.apply_paper_preset(5)
+        self.assertEqual(w.controller._start, start)
+        self.assertEqual(w.controller._motion.frequency, 3)
+        w.paper_cw.click()
+        self.assertEqual(w.controller.status()[0], "idle")
+        w.set_rotate_translate(90)
+        legacy = w.controller._motion
+        self.assertEqual(legacy.gains, (1, 1.6, 1))
+        self.assertEqual((legacy.frequency, legacy.overlay), (2, 50))
+        w.paper_equal.click()
+        self.assertEqual(w.controller._motion, legacy)
+        w.paper_ccw.click()
+        w.emergency_stop()
+        self.assertTrue(w.controller.latched)
+        self.assertEqual(self.port.frames[-STOP_FRAMES:], [encode(ZERO)] * STOP_FRAMES)
+        w.apply_paper_preset(4)
+        w.set_paper("CW")
+        self.assertEqual(w.controller.status()[0], "idle")
+
+    def test_paper_recording_and_preset_atomicity(self):
+        w = self.w
+        path = self.start_video()
+        w.paper_amplitude.setValue(80)
+        w.paper_ccw.click()
+        w.update_camera_frame()
+        w.apply_paper_preset(4.5)
+        self.assertIn("同比缩放", w.paper_note.text())
+        w.update_camera_frame()
+        w.paper_pair.setCurrentIndex(1)
+        w.apply_paper_preset(4.5)
+        w.update_camera_frame()
+        w.stop_all()
+        w.stop_recording()
+        with path.with_suffix(".csv").open(encoding="utf-8-sig") as f:
+            rows = list(csv.DictReader(f))
+        frames = [r for r in rows if r["kind"] == "frame"]
+        self.assertEqual([r["shape"] for r in frames], ["paper_rmf", "paper_hermf", "paper_hermf"])
+        self.assertTrue(all(r["rotation_drive"] == "paper_cp" and r["overlay"] == "0"
+                            for r in frames))
+        presets = [r for r in rows if r["event"] == "paper_preset"]
+        self.assertEqual([(r["cp1"], r["cp2"]) for r in presets], [("1.5", "1.0"), ("1.0", "1.5")])
+        self.assertAlmostEqual(float(frames[1]["cp1_limited"]), 1.25)
+        self.assertAlmostEqual(float(frames[1]["cp2_limited"]), 5/6)
+        self.assertFalse(any(r["event"] == "gain_change" for r in rows))
 
     def test_emergency_latches_on_press_and_cannot_restart_by_reconnect(self):
         w = self.w
@@ -343,6 +479,53 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual(self.port.frames, [encode(ZERO)] * (STOP_FRAMES + 1))
         self.assertTrue(self.w.controller.latched)
         self.assertIn("积压", self.w.controller.status()[-1])
+
+    def test_explicit_board_reset_waits_for_new_banner_and_stays_locked(self):
+        w = self.w
+        path = self.start_video()
+        w.set_rotate("CW")
+        self.wait_for(lambda: self.port.frames[-1] != encode(ZERO))
+        self.port.reply = BOOT_OFF
+        w.board_reset_button.click()
+        self.assertEqual(self.port.frames[-(STOP_FRAMES+1):],
+                         [encode(ZERO)] * STOP_FRAMES + [b"!OCTO:RESET\r\n"])
+        self.assertIn("等待", w.output_notice.text())
+        self.assertFalse(w.controller.reset_stop())
+        w.board_reset_button.click()
+        w.set_rotate("CCW")
+        self.assertEqual(self.port.frames.count(BOARD_RESET), 1)
+        self.port.reply = b"000000000000!OCTO:BOOT:"
+        w.refresh_output()
+        self.assertFalse(w.reset_stop_button.isEnabled())
+        self.port.reply = b"SW:OFF\r\n"
+        w.refresh_output()
+        self.assertTrue(w.reset_stop_button.isEnabled())
+        self.assertTrue(w.controller.latched)
+        self.assertEqual(self.port.frames[-1], encode(ZERO))
+        w.reset_stop()
+        self.assertEqual(w.controller.status()[0], "idle")
+        w.stop_recording()
+        with path.with_suffix(".csv").open(encoding="utf-8-sig") as f:
+            events = [r["event"] for r in csv.DictReader(f)]
+        self.assertEqual(events.count("board_reset_sent"), 1)
+        self.assertIn("board_boot_off", events)
+
+    def test_reset_without_firmware_response_fails_closed(self):
+        w = self.w
+        with patch("swarm_control.RESET_TIMEOUT", 0):
+            w.board_reset_button.click()
+        self.assertTrue(self.port.closed)
+        self.assertTrue(w.controller.latched)
+        self.assertFalse(w.controller.reset_stop())
+        self.assertIn("未收到重启回执", w.controller.status()[-1])
+        self.assertEqual(self.port.frames.count(BOARD_RESET), 1)
+
+    def test_zero_and_emergency_do_not_reset_the_board(self):
+        w = self.w
+        w.stop_all()
+        w.emergency_stop()
+        self.assertNotIn(BOARD_RESET, self.port.frames)
+        self.assertTrue(all(f == encode(ZERO) for f in self.port.frames))
 
     def test_gui_blocked_and_live_ellipse(self):
         w = self.w
@@ -475,6 +658,64 @@ class InterfaceTests(unittest.TestCase):
         self.addCleanup(self.w.stop_recording)
         self.assertTrue(self.w.recording, self.w.log_lines)
         return Path(self.w.video_filename)
+
+    def test_camera_requests_720p30_and_handles_other_input_sizes(self):
+        w = self.w
+        with patch("cv2.VideoCapture") as camera:
+            w.open_camera()
+            capture = camera.return_value
+            capture.set.assert_any_call(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+            capture.set.assert_any_call(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+            capture.set.assert_any_call(cv2.CAP_PROP_FPS, 30)
+            w.close_camera()
+
+        path = self.start_video()
+        for height, width in [(1080, 1920), (720, 1280), (480, 640)]:
+            w.cap.read.return_value = (True, np.full((height, width, 3), 210, np.uint8))
+            w.update_camera_frame()
+        w.stop_recording()
+        video = cv2.VideoCapture(str(path))
+        try:
+            self.assertEqual(video.get(cv2.CAP_PROP_FPS), 30)
+            for padded in (False, False, True):
+                ok, frame = video.read()
+                self.assertTrue(ok)
+                self.assertEqual(frame.shape[:2], (720, 1280))
+                self.assertGreater(frame[360, 640].mean(), 180)
+                self.assertEqual(frame[360, 20].mean() < 20, padded)
+            self.assertFalse(video.read()[0])
+        finally:
+            video.release()
+
+    def test_toggle_recording_text_keeps_frames_and_csv(self):
+        w = self.w
+        self.assertTrue(w.record_overlay_checkbox.isChecked())
+        w.record_overlay_checkbox.setChecked(False)
+        path = self.start_video()
+        w.cap.read.return_value = (True, np.zeros((720, 1280, 3), np.uint8))
+        w.paper_ccw.click()
+        with patch.object(w, "draw_recording_motion_overlay",
+                          wraps=w.draw_recording_motion_overlay) as draw:
+            for enabled in (False, True, False):
+                w.record_overlay_checkbox.setChecked(enabled)
+                w.update_camera_frame()
+            self.assertEqual(draw.call_count, 1)
+        self.assertEqual(w.controller.status()[0], "paper")
+        w.stop_recording()
+        with path.with_suffix(".csv").open(encoding="utf-8-sig") as f:
+            frames = [r for r in csv.DictReader(f) if r["kind"] == "frame"]
+        self.assertEqual([r["frame_index"] for r in frames], ["0", "1", "2"])
+        self.assertEqual([r["text_overlay"] for r in frames], ["0", "1", "0"])
+        self.assertTrue(all(r["mode"] == "paper" for r in frames))
+        video = cv2.VideoCapture(str(path))
+        try:
+            for visible in (False, True, False):
+                ok, frame = video.read()
+                self.assertTrue(ok)
+                self.assertEqual(bool(frame.max() > 100), visible)
+            self.assertFalse(video.read()[0])
+        finally:
+            video.release()
 
     def test_video_frame_matching_and_operation_history(self):
         w = self.w

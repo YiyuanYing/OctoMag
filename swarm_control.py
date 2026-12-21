@@ -6,10 +6,10 @@ import time
 
 import numpy as np
 
+import paper_control
+from paper_control import COIL_PAIRS, PAPER_SHAPES
 
-# Top view, physical coils 1..6 in serial order a0..a5.
-ANGLES = (150, 210, 270, 330, 30, 90)
-DIRECTIONS = tuple((math.cos(math.radians(a)), math.sin(math.radians(a))) for a in ANGLES)
+
 ZERO = (0,) * 6
 BAUD_RATE = 115200
 CMD_MAX = 99
@@ -22,8 +22,9 @@ FRAME_BYTES = 43
 STOP_FRAMES = 3
 STOP_INTERVAL = 0.033
 DRAIN_TIMEOUT = 0.050
-# Opposite coils, in the paper's CP1, CP2, CP3 order.
-COIL_PAIRS = ((0, 3), (2, 5), (4, 1))
+BOARD_RESET = b"!OCTO:RESET\r\n"
+BOOT_OFF = b"!OCTO:BOOT:SW:OFF\r\n"
+RESET_TIMEOUT = 1.0
 UNIT_GAINS = (1.0, 1.0, 1.0)
 
 # Rows a0..a5: B(0) in mT for +1 A in each coil, exported from the reference
@@ -44,6 +45,17 @@ ROTATION_MODES = ("rotate", "rotate_translate")
 _PAIR_RESPONSE = (CENTER_MT_PER_A[:3] - CENTER_MT_PER_A[3:]).T
 _XY_COEFF = np.linalg.solve(_PAIR_RESPONSE, np.eye(3)[:, :2])
 _XY_WEIGHTS = (_XY_COEFF / np.linalg.norm(_XY_COEFF, axis=1).max()).tolist()
+_PAPER_OFFSETS = paper_control.phase_offsets(_XY_WEIGHTS)
+
+# Model-center derivatives dBz/dx and dBz/dy, in T/(m·A), for +1 A
+# in both members of each opposite pair. Same model and order as above.
+_PAIR_BZ_GRADIENT = np.array([
+    [0.5008039389, -0.0000380457, -0.5008325333],
+    [-0.2891853237, 0.5783156637, -0.2891379001],
+])
+_TRANSLATION_GRADIENT_COEFF = np.linalg.pinv(_PAIR_BZ_GRADIENT)
+_TRANSLATION_BIAS = np.linalg.solve(_PAIR_RESPONSE, [0.0, 0.0, 1.0])
+_TRANSLATION_BIAS /= np.linalg.norm(_TRANSLATION_BIAS)
 
 
 @dataclass(frozen=True)
@@ -80,10 +92,15 @@ class Motion:
 
     @property
     def peak(self):
+        if self.shape in PAPER_SHAPES:
+            # The paper mode applies the ceiling once to the full CP triple.
+            return max(0, self.amplitude // 2)
         return max(0, min(self.amplitude // 2, self.pair_limit))
 
     def effective_gains(self):
-        """Cap each pair's AC amplitude independently."""
+        """Legacy HeRMF caps individual pairs. Paper mode scales all three."""
+        if self.shape in PAPER_SHAPES:
+            return paper_control.effective_gains(self.peak, self.maximum, self.gains)
         if self.shape != "HeRMF":
             return UNIT_GAINS
         if not self.peak:
@@ -151,26 +168,33 @@ def limit_step(previous, target, maximum, delta, scale=1.0):
                  for last, v in zip(previous, target))
 
 
+def translation_currents(m):
+    """Static magnetization along +Z and signed in-plane pull at the model center."""
+    strength = min(m.translation, m.maximum)
+    if strength <= 0:
+        return ZERO
+    angle = math.radians(m.angle)
+    gradient = _TRANSLATION_GRADIENT_COEFF @ [math.cos(angle), math.sin(angle)]
+    gradient /= np.linalg.norm(gradient)
+    # Split the command's L2 budget evenly between magnetization and gradient.
+    # Only the common component reverses when the requested pull reverses.
+    bias = _TRANSLATION_BIAS
+    currents = np.concatenate((bias + gradient, -bias + gradient)) * (strength / 2)
+    return tuple(round(value) for value in currents)
+
+
 def target_currents(m, phase):
+    if m.mode == "paper":
+        if m.shape not in PAPER_SHAPES:
+            raise ValueError("Expected paper RMF or HeRMF")
+        return paper_control.currents(phase, _PAPER_OFFSETS, m.peak, m.effective_gains())
     if m.mode == "pulse":
         return tuple(min(m.pulse, m.maximum) if i == m.coil else 0 for i in range(6))
     if m.mode in ROTATION_MODES:
         return xy_currents(m, phase)
-    if m.mode != "translate":
-        return ZERO
-
-    # Standalone translation retains its existing three-coil mapping.
-    peak = min(m.translation, m.maximum)
-    if peak <= 0:
-        return ZERO
-    indices = (0, 2, 4)
-    phi = math.radians(m.angle)
-    x, y = math.cos(phi), math.sin(phi)
-    projections = [x * dx + y * dy for dx, dy in DIRECTIONS]
-    low = min(projections[i] for i in indices)
-    span = max(projections[i] for i in indices) - low
-    return tuple(round(peak * (p - low) / span) if i in indices else 0
-                 for i, p in enumerate(projections))
+    if m.mode == "translate":
+        return translation_currents(m)
+    return ZERO
 
 
 def encode(currents):
@@ -191,6 +215,8 @@ class Controller:
         self._lock = threading.Lock()
         self._active = threading.Event()
         self._closed = False
+        self._reset_deadline = None
+        self._reset_reply = b""
         self._latched = False
         self._port = None
         self._error = None
@@ -210,29 +236,82 @@ class Controller:
         with self._lock:
             return self._latched
 
+    def stop_and_reset_board(self):
+        """One explicit board reset, never triggered by an ordinary zero frame."""
+        with self._lock:
+            if self._closed or self._reset_deadline is not None:
+                return False
+            self._latched = True
+            self._event("board_reset_requested")
+            self._stop()
+            if self._port is None or self._error:
+                return False
+            try:
+                # Discard old echo data and any stale boot banner.
+                self._port.reset_input_buffer()
+                if self._port.write(BOARD_RESET) != len(BOARD_RESET):
+                    raise IOError("复位指令写入不完整")
+                self._reset_reply = b""
+                self._reset_deadline = time.perf_counter() + RESET_TIMEOUT
+                self._event("board_reset_sent")
+                return True
+            except Exception as exc:
+                self._reset_failed(exc)
+                return False
+
+    def _reset_failed(self, exc):
+        self._reset_deadline = None
+        self._error = f"STM32 复位未确认：{exc}。输出未知，请独立断电"
+        self._event("board_reset_failed")
+        self._disconnect()
+
+    def poll_board_reset(self):
+        """Read only queued bytes. The regular GUI timer calls this while locked out."""
+        with self._lock:
+            if self._reset_deadline is None:
+                return None
+            try:
+                size = min(512, self._port.in_waiting)
+                if size:
+                    self._reset_reply += self._port.read(size)
+                    if BOOT_OFF in self._reset_reply:
+                        self._reset_deadline = None
+                        self._event("board_boot_off")
+                        # The new firmware requires a zero handshake after boot.
+                        self._write(ZERO)
+                        return "booted"
+                    self._reset_reply = self._reset_reply[-len(BOOT_OFF):]
+                if time.perf_counter() >= self._reset_deadline:
+                    raise TimeoutError("未收到重启回执，请核对固件和串口")
+                return "waiting"
+            except Exception as exc:
+                self._reset_failed(exc)
+                return "failed"
+
     def reset_stop(self):
         """Clear only the host interlock. Never start a motion or clear an I/O fault."""
         with self._lock:
-            if self._closed or self._error or self._motion.mode != "idle" or not self._latched:
+            if (self._closed or self._error or self._reset_deadline is not None
+                    or self._motion.mode != "idle" or not self._latched):
                 return False
             self._latched = False
             self._event("stop_reset")
             return True
 
-    def _event(self, event, *, error=None):
+    def _event(self, event, *, error=None, text_overlay=None):
         # Only enqueue immutable snapshots while holding the controller lock.
         if self._recorder is not None:
             self._recorder.capture(event, self._motion, self._last, self._rate,
-                                   self._port is not None, error or self._error)
+                                   self._port is not None, error or self._error, text_overlay=text_overlay)
 
     def begin_recording(self, recorder):
         with self._lock:
             self._recorder = recorder
             self._event("record_start")
 
-    def video_frame(self):
+    def video_frame(self, *, text_overlay=True):
         with self._lock:
-            self._event("frame")
+            self._event("frame", text_overlay=text_overlay)
             return self._motion, self._error
 
     def end_recording(self):
@@ -259,6 +338,9 @@ class Controller:
             self._event("disconnect")
 
     def _disconnect(self):
+        if self._reset_deadline is not None:
+            self._event("board_reset_interrupted")
+            self._reset_deadline = None
         port, self._port = self._port, None
         if port is not None:
             try:
@@ -289,7 +371,7 @@ class Controller:
                 return
             elif self._motion == m and event == "settings":
                 return
-            elif self._motion.shape != m.shape:
+            elif self._motion.shape != m.shape and event == "settings":
                 event = "shape_change"
             elif self._motion.gains != m.gains and event == "settings":
                 event = "gain_change"

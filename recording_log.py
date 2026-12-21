@@ -12,7 +12,7 @@ COLUMNS = (
     "cp1", "cp2", "cp3", "cp1_limited", "cp2_limited", "cp3_limited",
     "ellipse_ratio", "axis_deg", "angle_deg", "translation", "overlay", "pulse_coil",
     "pulse", "maximum", "delta", "ramp_up_s", "ramp_down_s", "target_hz", "write_hz",
-    "a0", "a1", "a2", "a3", "a4", "a5", "error", "rotation_drive",
+    "a0", "a1", "a2", "a3", "a4", "a5", "error", "rotation_drive", "text_overlay",
 )
 
 
@@ -33,7 +33,7 @@ class RecordingLog:
             self._file.close()
             raise
 
-    def capture(self, event, motion, currents, rate, connected, error):
+    def capture(self, event, motion, currents, rate, connected, error, *, text_overlay=None):
         # Called in order, under the same lock as serial writes and parameter updates.
         now = time.perf_counter()
         if event == "record_start":
@@ -43,7 +43,7 @@ class RecordingLog:
             self.frame_index += 1
         try:
             self._queue.put_nowait((event, self.frame_index, now - self._t0,
-                                    motion, currents, rate, connected, error))
+                                    motion, currents, rate, connected, error, text_overlay))
         except Full:
             self._overflow = True
 
@@ -51,7 +51,7 @@ class RecordingLog:
         # Only the GUI timer and final close drain the queue, outside the control lock.
         while True:
             try:
-                event, frame, elapsed, m, values, rate, connected, error = self._queue.get_nowait()
+                event, frame, elapsed, m, values, rate, connected, error, text_overlay = self._queue.get_nowait()
             except Empty:
                 break
             output = "error" if error else ("serial" if connected else "preview")
@@ -65,7 +65,9 @@ class RecordingLog:
                 m.overlay, m.coil, m.pulse, m.maximum, m.delta, m.ramp_up, m.ramp_down,
                 round(1 / m.period, 3), round(rate, 2),
                 *(("",) * 6 if error else values), error or "",
+                "paper_cp" if m.mode == "paper" else
                 "xy_bipolar" if m.mode in ("rotate", "rotate_translate") else "",
+                int(text_overlay) if text_overlay is not None else "",
             ))
         self._file.flush()
         if self._overflow:

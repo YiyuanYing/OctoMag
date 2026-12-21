@@ -30,11 +30,32 @@ from PySide6.QtWidgets import (
 )
 
 
+import paper_control
 from recording_log import RecordingLog, VIDEO_FPS
 from swarm_control import (
     BAUD_RATE, CMD_MAX, COIL_PAIRS, DEFAULT_LIMIT, DEFAULT_PERIOD, FRAME_BYTES,
     MAX_DELTA, ROTATION_MODES, UNIT_GAINS, Controller, Motion, encode,
 )
+
+
+VIDEO_SIZE = (1280, 720)  # OpenCV uses (width, height).
+
+
+def fit_recording_frame(frame):
+    """Keep the whole field of view and the original aspect ratio."""
+    height, width = frame.shape[:2]
+    if (width, height) == VIDEO_SIZE:
+        return frame
+    target_width, target_height = VIDEO_SIZE
+    scale = min(target_width / width, target_height / height)
+    size = (max(1, round(width * scale)), max(1, round(height * scale)))
+    method = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
+    resized = cv2.resize(frame, size, interpolation=method)
+    if size == VIDEO_SIZE:
+        return resized
+    dx, dy = target_width - size[0], target_height - size[1]
+    return cv2.copyMakeBorder(resized, dy // 2, dy - dy // 2,
+                              dx // 2, dx - dx // 2, cv2.BORDER_CONSTANT)
 
 
 class MicroClusterManualControlGUI(QMainWindow):
@@ -51,6 +72,7 @@ class MicroClusterManualControlGUI(QMainWindow):
         # 控制状态。
         self.motion_mode = "idle"
         self.rotate_direction = "CCW"
+        self.paper_direction = "CCW"
         self.translation_angle_deg = 0
         self.rotate_translate_angle_deg = 0
         self.pulse_coil_index = 0
@@ -100,6 +122,11 @@ class MicroClusterManualControlGUI(QMainWindow):
         left_layout.setSpacing(10)
         left_layout.addWidget(self.build_serial_ui())
         left_layout.addWidget(self.build_emergency_ui())
+        self.board_reset_button = QPushButton("停止并复位 STM32")
+        self.board_reset_button.setEnabled(False)
+        self.board_reset_button.setToolTip("需新版固件。先锁定并请求归零，再发送一次系统复位请求，复位后不自动启动")
+        self.board_reset_button.clicked.connect(self.stop_and_reset_board)
+        left_layout.addWidget(self.board_reset_button)
         self.motion_tabs = tabs = QTabWidget()
         tabs.addTab(self.build_rotation_ui(), "旋转")
         movement = QWidget()
@@ -109,6 +136,7 @@ class MicroClusterManualControlGUI(QMainWindow):
         movement_layout.addStretch()
         tabs.addTab(movement, "平动与组合")
         tabs.addTab(self.build_pulse_ui(), "点动")
+        tabs.addTab(self.build_paper_ui(), "论文 RMF")
         left_layout.addWidget(tabs)
         left_layout.addWidget(self.build_smooth_ui())
         left_layout.addStretch(1)
@@ -192,6 +220,9 @@ class MicroClusterManualControlGUI(QMainWindow):
         snapshot_button = QPushButton("保存截图")
         start_record_button = QPushButton("开始录像")
         stop_record_button = QPushButton("停止录像")
+        self.record_overlay_checkbox = QCheckBox("录像叠字")
+        self.record_overlay_checkbox.setChecked(True)
+        self.record_overlay_checkbox.setToolTip("可在录像中切换。关闭后从下一帧起不绘制任何文字，CSV 仍同步记录")
         self.camera_status_label = QLabel("相机：未打开")
 
         open_button.clicked.connect(self.open_camera)
@@ -209,6 +240,7 @@ class MicroClusterManualControlGUI(QMainWindow):
         record_controls.addWidget(snapshot_button)
         record_controls.addWidget(start_record_button)
         record_controls.addWidget(stop_record_button)
+        record_controls.addWidget(self.record_overlay_checkbox)
 
         preview = QHBoxLayout()
         preview.addStretch()
@@ -229,6 +261,10 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.translation_current_spin = QSpinBox()
         self.translation_current_spin.setRange(0, CMD_MAX)
         self.translation_current_spin.setValue(30)
+        self.translation_current_spin.setToolTip(
+            "六路指令的分配强度。模型中心用固定方向的磁化场和可反向的水平梯度产生牵引，"
+            "画面方向需用样品实测核对。"
+        )
 
         forward_button = QPushButton("前进")
         backward_button = QPushButton("后退")
@@ -242,7 +278,7 @@ class MicroClusterManualControlGUI(QMainWindow):
         right_button.clicked.connect(lambda: self.set_translate(0))
         stop_button.clicked.connect(self.stop_all)
 
-        layout.addWidget(QLabel("平动电流"), 0, 0)
+        layout.addWidget(QLabel("平动强度"), 0, 0)
         layout.addWidget(self.translation_current_spin, 0, 1, 1, 3)
         layout.addWidget(forward_button, 1, 1)
         layout.addWidget(left_button, 2, 0)
@@ -351,6 +387,64 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.xy_note.setMinimumWidth(260)
         layout.addWidget(self.xy_note, 8, 0, 1, 3)
 
+        return group
+
+    def build_paper_ui(self):
+        group = QGroupBox("论文 RMF / HeRMF · 整对调幅")
+        layout = QGridLayout(group)
+        self.paper_cw = QPushButton("顺时针旋转")
+        self.paper_ccw = QPushButton("逆时针旋转")
+        stop = QPushButton("停止")
+        self.paper_cw.clicked.connect(lambda: self.set_paper("CW"))
+        self.paper_ccw.clicked.connect(lambda: self.set_paper("CCW"))
+        stop.clicked.connect(self.stop_all)
+        for col, button in enumerate((self.paper_cw, self.paper_ccw, stop)):
+            layout.addWidget(button, 0, col)
+
+        self.paper_frequency = QDoubleSpinBox()
+        self.paper_frequency.setRange(0.01, 20.0)
+        self.paper_frequency.setSingleStep(0.1)
+        self.paper_frequency.setValue(1.0)
+        self.paper_frequency.setSuffix(" Hz")
+        self.paper_amplitude = QSpinBox()
+        self.paper_amplitude.setRange(0, CMD_MAX)
+        self.paper_amplitude.setValue(30)
+        self.paper_amplitude.setToolTip("比例为 3 时的峰峰值，单位为串口指令")
+        layout.addWidget(QLabel("频率"), 1, 0)
+        layout.addWidget(self.paper_frequency, 1, 1, 1, 2)
+        layout.addWidget(QLabel("基准峰峰值"), 2, 0)
+        layout.addWidget(self.paper_amplitude, 2, 1, 1, 2)
+
+        self.paper_equal = QPushButton("纯旋转 3:3:3")
+        self.paper_equal.clicked.connect(lambda: self.apply_paper_preset(paper_control.REFERENCE))
+        self.paper_pair = QComboBox()
+        self.paper_spins = []
+        for i, (a, b) in enumerate(COIL_PAIRS):
+            self.paper_pair.addItem(f"增强 CP{i+1}")
+            spin = QDoubleSpinBox()
+            spin.setRange(0.1, 9.0)
+            spin.setSingleStep(0.1)
+            spin.setValue(paper_control.REFERENCE)
+            spin.setKeyboardTracking(False)
+            spin.setToolTip("相对幅值，3 为基准。运行时修改会立即生效")
+            self.paper_spins.append(spin)
+            layout.addWidget(QLabel(f"CP{i+1}  a{a}/a{b}"), 5, i)
+            layout.addWidget(spin, 6, i)
+        self.paper_pair.setToolTip("选择预设要增强的线圈对，再点击下方比例按钮")
+        layout.addWidget(self.paper_equal, 3, 0)
+        layout.addWidget(self.paper_pair, 3, 1, 1, 2)
+        for col, strength in enumerate(paper_control.BOOSTS):
+            button = QPushButton(f"增强至 {strength:g}")
+            button.setToolTip("只增强所选线圈对，其他两对恢复为 3。运行中立即生效")
+            button.clicked.connect(lambda checked=False, s=strength: self.apply_paper_preset(s))
+            layout.addWidget(button, 4, col)
+        self.paper_note = QLabel()
+        self.paper_note.setWordWrap(True)
+        self.paper_note.setMinimumWidth(270)
+        layout.addWidget(self.paper_note, 7, 0, 1, 3)
+        hint = QLabel("CP 数值为比例，非安培。牵引方向取决于位置。\n上限和每帧变化沿用“旋转”页。")
+        hint.setWordWrap(True)
+        layout.addWidget(hint, 8, 0, 1, 3)
         return group
 
     def build_smooth_ui(self):
@@ -518,7 +612,7 @@ class MicroClusterManualControlGUI(QMainWindow):
                 self.refresh_output()
                 return
             self.serial_status_label.setText(f"已打开 {port}")
-            self.log(f"串口已打开：{port}，{BAUD_RATE} baud，STM32 {FRAME_BYTES} 字节。无板端回执验证")
+            self.log(f"串口已打开：{port}，{BAUD_RATE} baud，STM32 {FRAME_BYTES} 字节。指令回显不代表实测电流")
             self.refresh_output()
         except Exception as exc:
             self.log(f"串口连接失败：{port}, {exc}")
@@ -541,9 +635,14 @@ class MicroClusterManualControlGUI(QMainWindow):
                 self.log(f"相机打开失败：index={index}")
                 return
 
-            self.camera_timer.start(30)
-            self.camera_status_label.setText(f"相机：已打开 index={index}")
-            self.log(f"相机已打开：index={index}")
+            # Some drivers ignore these requests. Check the actual image at recording time.
+            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, VIDEO_SIZE[0])
+            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, VIDEO_SIZE[1])
+            self.cap.set(cv2.CAP_PROP_FPS, VIDEO_FPS)
+            self.camera_timer.setTimerType(Qt.PreciseTimer)
+            self.camera_timer.start(round(1000 / VIDEO_FPS))
+            self.camera_status_label.setText(f"相机：已打开 index={index} · 录像 720p / 30 FPS")
+            self.log(f"相机已打开：index={index}，请求采集 1280×720 / 30 FPS")
         except Exception as exc:
             self.cap = None
             self.camera_status_label.setText("相机：打开失败")
@@ -581,19 +680,21 @@ class MicroClusterManualControlGUI(QMainWindow):
 
             if self.recording:
                 try:
-                    if frame.shape[:2] != self.recording_size:
-                        raise ValueError("相机分辨率已改变")
-                    motion, error = self.controller.video_frame()
+                    overlay = self.record_overlay_checkbox.isChecked()
+                    motion, error = self.controller.video_frame(text_overlay=overlay)
                     if motion.mode != self.motion_mode:
                         self.motion_mode = motion.mode
                         self.update_mode_display()
-                    prefix = f"#{self.video_log.frame_index}  "
-                    if error:
-                        prefix += "串口故障  "
-                    elif motion.mode in ROTATION_MODES and motion.shape == "HeRMF":
-                        if motion.effective_gains() != motion.gains:
-                            prefix += "限幅  "
-                    self.video_writer.write(self.draw_recording_motion_overlay(frame, prefix))
+                    video_frame = fit_recording_frame(frame)
+                    if overlay:
+                        prefix = f"#{self.video_log.frame_index}  "
+                        if error:
+                            prefix += "串口故障  "
+                        elif motion.mode == "paper" or (motion.mode in ROTATION_MODES and motion.shape == "HeRMF"):
+                            if motion.effective_gains() != motion.gains:
+                                prefix += "限幅  "
+                        video_frame = self.draw_recording_motion_overlay(video_frame, prefix)
+                    self.video_writer.write(video_frame)
                 except Exception as exc:
                     self.log(f"写入录像失败：{exc}")
                     self.stop_recording()
@@ -645,15 +746,15 @@ class MicroClusterManualControlGUI(QMainWindow):
                     raise RuntimeError("没有可用画面")
                 self.latest_frame = frame.copy()
 
-            self.recording_size = self.latest_frame.shape[:2]
-            height, width = self.recording_size
+            height, width = self.latest_frame.shape[:2]
+            self.log(f"相机输入 {width}×{height}，录像 1280×720 / 30 FPS")
             filename = Path(datetime.now().strftime("video_%Y%m%d_%H%M%S_%f.avi")).resolve()
             if filename.exists():
                 raise FileExistsError(filename)
             self.video_log = RecordingLog(filename.with_suffix(".csv"))
             self.video_filename = str(filename)
             self.video_writer = cv2.VideoWriter(
-                str(filename), cv2.VideoWriter_fourcc(*"XVID"), VIDEO_FPS, (width, height)
+                str(filename), cv2.VideoWriter_fourcc(*"XVID"), VIDEO_FPS, VIDEO_SIZE
             )
             if not self.video_writer.isOpened():
                 raise RuntimeError("无法打开视频文件")
@@ -691,6 +792,43 @@ class MicroClusterManualControlGUI(QMainWindow):
             with QSignalBlocker(spin):
                 spin.setValue(1.0)
         self.sync_motion(event="reset_gains")
+
+    def apply_paper_preset(self, strength):
+        ratios = paper_control.preset(self.paper_pair.currentIndex(), strength)
+        for spin, value in zip(self.paper_spins, ratios):
+            with QSignalBlocker(spin):
+                spin.setValue(value)
+        # Publish the triple atomically, with no restart or phase reset.
+        self.sync_motion(event="paper_preset" if self.motion_mode == "paper" else "settings")
+
+    def paper_motion(self, common):
+        ratios = tuple(s.value() for s in self.paper_spins)
+        equal = len(set(ratios)) == 1
+        m = Motion(
+            mode="paper", shape="paper_rmf" if equal else "paper_hermf",
+            gains=tuple(r / paper_control.REFERENCE for r in ratios),
+            frequency=self.paper_frequency.value(), amplitude=self.paper_amplitude.value(),
+            clockwise=self.paper_direction == "CW", overlay=0, translation=0,
+            maximum=common.maximum, delta=common.delta, period=common.period,
+            ramp_up=common.ramp_up, ramp_down=common.ramp_down,
+        )
+        effective = m.effective_gains()
+        peaks = tuple(m.peak * g for g in effective)
+        samples = 1 / (m.frequency * m.period)
+        self.paper_label = "RMF 纯旋转" if equal else "HeRMF 旋转 + 梯度"
+        self.paper_ratio_text = "/".join(f"{r:g}" for r in ratios)
+        note = f"{self.paper_label} · {samples:.1f} 帧/圈\n"
+        if not max(peaks):
+            note += "有效峰值为 0"
+        else:
+            note += ("同比缩放后" if effective != m.gains else "目标") + "峰值 "
+            note += " / ".join(f"{v:.1f}" for v in peaks)
+            if samples <= 2:
+                note += "\n采样混叠，旋转方向无法保证"
+            elif 2 * max(peaks) * math.sin(math.pi / samples) > m.delta:
+                note += "\n每帧变化可能受限，实际比例会偏离"
+        self.paper_note.setText(note)
+        return m
 
     def sync_motion(self, *args, start=False, event="settings"):
         shape = self.shape_combo.currentData()
@@ -741,6 +879,9 @@ class MicroClusterManualControlGUI(QMainWindow):
                                    if limited else "双极交流 · 0 倍关闭该对")
             self.gain_note.setStyleSheet("color: #e58625; font-weight: bold" if limited else "")
             self.display_gains = effective
+        paper = self.paper_motion(motion)
+        if self.motion_mode == "paper":
+            motion = paper
         self.controller.set_motion(motion, start=start, event=event)
         self.update_mode_display()
 
@@ -769,6 +910,12 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.rotate_direction = direction
         self.start_motion("rotate")
 
+    def set_paper(self, direction):
+        if self.motion_mode == "paper" and self.paper_direction == direction:
+            return self.stop_all()
+        self.paper_direction = direction
+        self.start_motion("paper")
+
     def set_rotate_translate(self, angle_deg):
         if self.motion_mode == "rotate_translate" and self.rotate_translate_angle_deg == angle_deg:
             return self.stop_all()
@@ -790,6 +937,11 @@ class MicroClusterManualControlGUI(QMainWindow):
     def emergency_stop(self):
         self.stop_all(force_immediate=True, event="emergency_stop")
 
+    def stop_and_reset_board(self):
+        if self.controller.stop_and_reset_board():
+            self.log("已请求 STM32 复位，等待新版固件的重启回执")
+        self.refresh_output()
+
     def reset_stop(self):
         if self.controller.reset_stop():
             self.log("已解除软件锁定，未启动输出。实际电流需独立确认")
@@ -802,17 +954,24 @@ class MicroClusterManualControlGUI(QMainWindow):
             except Exception as exc:
                 self.log(f"日志写入失败，停止录像：{exc}")
                 self.stop_recording()
+        reset = self.controller.poll_board_reset()
+        if reset == "booted":
+            self.log("已收到 STM32 软件复位启动回执，输出保持锁定。回执不代表实测电流")
         mode, currents, rate, connected, error = self.controller.status()
+        waiting = reset == "waiting"
+        self.board_reset_button.setEnabled(connected and not error and not waiting)
         latched = self.controller.latched
         self.motion_tabs.setEnabled(not latched and not error)
         self.reset_stop_button.setVisible(latched)
-        self.reset_stop_button.setEnabled(latched and not error)
+        self.reset_stop_button.setEnabled(latched and not error and not waiting)
         if error:
             notice = "输出未知，请独立断电。排除故障后再重连"
+        elif waiting:
+            notice = "已锁定 · 等待 STM32 复位回执，电流未确认"
         elif latched:
             notice = "软件急停已锁定 · 未确认断流，请独立断电"
         elif connected and mode == "idle":
-            notice = "主机已发零指令 · 无板端回执，未确认断流"
+            notice = "主机已发零指令 · 未确认实际断流"
         elif connected:
             notice = "六路数值为主机指令，未测量线圈电流"
         else:
@@ -894,6 +1053,10 @@ class MicroClusterManualControlGUI(QMainWindow):
 
     def get_recording_motion_text(self):
         """生成写入录像画面的当前运动模式文字。"""
+        if self.motion_mode == "paper":
+            direction = "顺时针" if self.paper_direction == "CW" else "逆时针"
+            return (f"论文 {self.paper_label} {direction}  {self.paper_frequency.value():g} Hz"
+                    f"  CP {self.paper_ratio_text}")
         if self.motion_mode == "translate":
             return f"{self.angle_to_recording_name(self.translation_angle_deg)}平动"
         if self.motion_mode in ROTATION_MODES:
@@ -965,6 +1128,7 @@ class MicroClusterManualControlGUI(QMainWindow):
 
         mode_names = {
             "idle": "主机空闲",
+            "paper": "论文 " + self.paper_label,
             "translate": "平动",
             "rotate": self.shape_combo.currentText().split()[0] + "旋转",
             "rotate_translate": self.shape_combo.currentText().split()[0] + "旋转 + 平动",
@@ -973,7 +1137,10 @@ class MicroClusterManualControlGUI(QMainWindow):
         }
         mode_text = mode_names.get(self.motion_mode, self.motion_mode)
 
-        if self.motion_mode == "translate":
+        if self.motion_mode == "paper":
+            direction_text = "顺时针" if self.paper_direction == "CW" else "逆时针"
+            direction_text += "  CP " + self.paper_ratio_text
+        elif self.motion_mode == "translate":
             direction_text = self.angle_to_name(self.translation_angle_deg)
         elif self.motion_mode == "rotate":
             direction_text = "顺时针" if self.rotate_direction == "CW" else "逆时针"
@@ -988,7 +1155,8 @@ class MicroClusterManualControlGUI(QMainWindow):
         else:
             direction_text = "-"
 
-        frequency_text = f"{self.frequency_spin.value():.2f} Hz" if hasattr(self, "frequency_spin") else "-"
+        frequency = self.paper_frequency if self.motion_mode == "paper" else self.frequency_spin
+        frequency_text = f"{frequency.value():.2f} Hz"
         record_text = "录制中 · CSV 同步" if self.recording else "未开始"
         if self.is_ramp_enabled():
             ramp_text = (
