@@ -414,9 +414,9 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.paper_frequency.setValue(1.0)
         self.paper_frequency.setSuffix(" Hz")
         self.paper_amplitude = QSpinBox()
-        self.paper_amplitude.setRange(0, CMD_MAX)
+        self.paper_amplitude.setRange(0, 2 * CMD_MAX)
         self.paper_amplitude.setValue(30)
-        self.paper_amplitude.setToolTip("比例为 3 时的峰峰值，单位为串口指令")
+        self.paper_amplitude.setToolTip("比例为 3 时的峰峰值，单位为串口指令。单路上限在“旋转”页设置")
         layout.addWidget(QLabel("频率"), 1, 0)
         layout.addWidget(self.paper_frequency, 1, 1, 1, 2)
         layout.addWidget(QLabel("基准峰峰值"), 2, 0)
@@ -893,8 +893,11 @@ class MicroClusterManualControlGUI(QMainWindow):
             note += " / ".join(f"{v:.1f}" for v in peaks)
             if samples <= 2:
                 note += "\n采样混叠，旋转方向无法保证"
-            elif 2 * max(peaks) * math.sin(math.pi / samples) > m.delta:
-                note += "\n每帧变化可能受限，实际比例会偏离"
+            else:
+                step = 2 * max(peaks) * math.sin(math.pi / samples)
+                note += f"\n理论最大帧差 {step:.2f} / 上限 {m.delta}"
+                if step > m.delta:
+                    note += " · 可能限速"
         self.paper_note.setText(note)
         return m
 

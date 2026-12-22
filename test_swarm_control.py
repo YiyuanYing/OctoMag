@@ -254,6 +254,14 @@ class PaperControlTests(unittest.TestCase):
             np.testing.assert_allclose(field / np.linalg.norm(field),
                                        (math.cos(phi), math.sin(phi), 0), atol=0.04)
 
+    def test_paper_full_amplitude_respects_shared_channel_ceiling(self):
+        m = Motion(mode="paper", shape="paper_rmf", amplitude=198, maximum=99)
+        for limit in (50, 99):
+            limited = replace(m, maximum=limit)
+            phases = (math.radians(deg) for deg in range(360))
+            self.assertEqual(max(abs(v) for phase in phases
+                                 for v in target_currents(limited, phase)), limit)
+
     def test_paper_boost_targets_only_selected_pair(self):
         m = Motion(mode="paper", shape="paper_hermf", amplitude=36)
         for i, pair in enumerate(((0, 3), (2, 5), (4, 1))):
@@ -329,6 +337,7 @@ class InterfaceTests(unittest.TestCase):
 
     def test_paper_tab_isolated_live_switch_and_interlock(self):
         w = self.w
+        self.assertEqual(w.paper_amplitude.maximum(), 198)
         w.shape_combo.setCurrentIndex(w.shape_combo.findData("HeRMF"))
         w.gain_spins[1].setValue(1.6)
         w.move_overlay_spin.setValue(50)
