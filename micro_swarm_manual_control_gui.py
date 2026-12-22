@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 import math
@@ -31,10 +32,11 @@ from PySide6.QtWidgets import (
 
 
 import paper_control
+from static_translation import AXES
 from recording_log import RecordingLog, VIDEO_FPS
 from swarm_control import (
     BAUD_RATE, CMD_MAX, COIL_PAIRS, DEFAULT_LIMIT, DEFAULT_PERIOD, FRAME_BYTES,
-    MAX_DELTA, ROTATION_MODES, UNIT_GAINS, Controller, Motion, encode,
+    MAX_DELTA, ROTATION_MODES, UNIT_GAINS, Controller, Motion, encode, static_overlay_plan,
 )
 
 
@@ -73,6 +75,8 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.motion_mode = "idle"
         self.rotate_direction = "CCW"
         self.paper_direction = "CCW"
+        self.static_angle_deg = 0
+        self.static_overlay_angle_deg = 0
         self.translation_angle_deg = 0
         self.rotate_translate_angle_deg = 0
         self.pulse_coil_index = 0
@@ -102,6 +106,7 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.rate_combo.currentIndexChanged.connect(self.sync_motion)
         self.shape_combo.currentIndexChanged.connect(self.sync_motion)
         self.shape_combo.currentIndexChanged.connect(self.log_shape_change)
+        self.static_overlay_direction.currentIndexChanged.connect(self.sync_motion)
         self.sync_motion()
         self.monitor_timer = QTimer(self)
         self.monitor_timer.timeout.connect(self.refresh_output)
@@ -136,7 +141,9 @@ class MicroClusterManualControlGUI(QMainWindow):
         movement_layout.addStretch()
         tabs.addTab(movement, "平动与组合")
         tabs.addTab(self.build_pulse_ui(), "点动")
-        tabs.addTab(self.build_paper_ui(), "论文 RMF")
+        tabs.addTab(self.build_paper_ui(), "RMF")
+        tabs.addTab(self.build_static_translation_ui(), "纯平动")
+        tabs.addTab(self.build_static_overlay_ui(), "旋转＋定向")
         left_layout.addWidget(tabs)
         left_layout.addWidget(self.build_smooth_ui())
         left_layout.addStretch(1)
@@ -309,7 +316,7 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.frequency_spin.setSuffix(" Hz")
 
         self.rotation_amplitude_spin = QSpinBox()
-        self.rotation_amplitude_spin.setRange(0, CMD_MAX)
+        self.rotation_amplitude_spin.setRange(0, 2 * CMD_MAX)
         self.rotation_amplitude_spin.setValue(30)
 
         self.max_current_spin = QSpinBox()
@@ -390,7 +397,7 @@ class MicroClusterManualControlGUI(QMainWindow):
         return group
 
     def build_paper_ui(self):
-        group = QGroupBox("论文 RMF / HeRMF · 整对调幅")
+        group = QGroupBox("RMF / HeRMF · 整对调幅")
         layout = QGridLayout(group)
         self.paper_cw = QPushButton("顺时针旋转")
         self.paper_ccw = QPushButton("逆时针旋转")
@@ -443,6 +450,65 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.paper_note.setMinimumWidth(270)
         layout.addWidget(self.paper_note, 7, 0, 1, 3)
         hint = QLabel("CP 数值为比例，非安培。牵引方向取决于位置。\n上限和每帧变化沿用“旋转”页。")
+        hint.setWordWrap(True)
+        layout.addWidget(hint, 8, 0, 1, 3)
+        return group
+
+    def add_motion_direction_buttons(self, layout, select_direction):
+        directions = (
+            ("向前 +Y", 90, 0, 1),
+            ("向左 −X", 180, 1, 0),
+            ("向右 +X", 0, 1, 2),
+            ("向后 −Y", 270, 2, 1),
+        )
+        for label, angle, row, col in directions:
+            button = QPushButton(label)
+            button.clicked.connect(lambda checked=False, a=angle: select_direction(a))
+            layout.addWidget(button, row, col)
+        stop = QPushButton("停止")
+        stop.clicked.connect(self.stop_all)
+        layout.addWidget(stop, 1, 1)
+
+    def build_static_translation_ui(self):
+        group = QGroupBox("纯平动")
+        layout = QGridLayout(group)
+        self.add_motion_direction_buttons(layout, self.set_static_translate)
+        hint = QLabel("方向以磁台模型坐标为准。点击方向后持续发送，点击停止结束。")
+        hint.setWordWrap(True)
+        layout.addWidget(hint, 3, 0, 1, 3)
+        return group
+
+    def build_static_overlay_ui(self):
+        group = QGroupBox("圆形旋转与定向平动")
+        layout = QGridLayout(group)
+        self.add_motion_direction_buttons(layout, self.set_static_overlay)
+
+        self.static_overlay_direction = QComboBox()
+        self.static_overlay_direction.addItem("逆时针", False)
+        self.static_overlay_direction.addItem("顺时针", True)
+        self.static_overlay_frequency = QDoubleSpinBox()
+        self.static_overlay_frequency.setRange(0.01, 20.0)
+        self.static_overlay_frequency.setSingleStep(0.1)
+        self.static_overlay_frequency.setValue(1.0)
+        self.static_overlay_frequency.setSuffix(" Hz")
+        self.static_overlay_amplitude = QSpinBox()
+        self.static_overlay_amplitude.setRange(0, 2 * CMD_MAX)
+        self.static_overlay_amplitude.setValue(30)
+        self.static_overlay_ratio = QSpinBox()
+        self.static_overlay_ratio.setRange(0, 100)
+        self.static_overlay_ratio.setSuffix(" %")
+        self.static_overlay_ratio.setToolTip("0% 为纯圆形旋转，100% 叠加所选方向的整组纯平动预设")
+        for row, (label, widget) in enumerate((
+                ("旋向", self.static_overlay_direction),
+                ("频率", self.static_overlay_frequency),
+                ("旋转峰峰值", self.static_overlay_amplitude),
+                ("平动叠加比例", self.static_overlay_ratio)), start=3):
+            layout.addWidget(QLabel(label), row, 0)
+            layout.addWidget(widget, row, 1, 1, 2)
+        self.static_overlay_note = QLabel()
+        self.static_overlay_note.setWordWrap(True)
+        layout.addWidget(self.static_overlay_note, 7, 0, 1, 3)
+        hint = QLabel("点方向启动。0% 为纯旋转。单路上限和每帧变化量在“旋转”页设置。")
         hint.setWordWrap(True)
         layout.addWidget(hint, 8, 0, 1, 3)
         return group
@@ -693,6 +759,8 @@ class MicroClusterManualControlGUI(QMainWindow):
                         elif motion.mode == "paper" or (motion.mode in ROTATION_MODES and motion.shape == "HeRMF"):
                             if motion.effective_gains() != motion.gains:
                                 prefix += "限幅  "
+                        elif motion.mode == "rotate_static" and static_overlay_plan(motion).scale < 1:
+                            prefix += "限幅  "
                         video_frame = self.draw_recording_motion_overlay(video_frame, prefix)
                     self.video_writer.write(video_frame)
                 except Exception as exc:
@@ -830,6 +898,28 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.paper_note.setText(note)
         return m
 
+    def static_overlay_motion(self, common):
+        motion = replace(common, mode="rotate_static", shape="xy_bipolar",
+                         frequency=self.static_overlay_frequency.value(),
+                         clockwise=self.static_overlay_direction.currentData(),
+                         amplitude=self.static_overlay_amplitude.value(),
+                         static_overlay_pct=self.static_overlay_ratio.value(),
+                         angle=self.static_overlay_angle_deg, overlay=0, translation=0,
+                         gains=UNIT_GAINS, ratio=1.0, axis=0)
+        plan = static_overlay_plan(motion)
+        samples = 1 / (motion.frequency * motion.period)
+        note = (f"{AXES[motion.angle]} · 整圈峰值 {plan.raw_peak:.1f} → "
+                f"{plan.raw_peak * plan.scale:.1f} · {samples:.1f} 帧/圈")
+        rotation_peak = plan.rotation_peak * plan.scale
+        if plan.scale < 1:
+            note += f"\n六路按 {plan.scale:.1%} 缩放"
+        if rotation_peak and samples <= 2:
+            note += "\n采样混叠，旋转方向无法保证"
+        elif 2 * rotation_peak * math.sin(math.pi / samples) > motion.delta:
+            note += "\n每帧变化可能受限，波形会失真"
+        self.static_overlay_note.setText(note)
+        return motion
+
     def sync_motion(self, *args, start=False, event="settings"):
         shape = self.shape_combo.currentData()
         ellipse = shape == "ellipse"
@@ -880,8 +970,15 @@ class MicroClusterManualControlGUI(QMainWindow):
             self.gain_note.setStyleSheet("color: #e58625; font-weight: bold" if limited else "")
             self.display_gains = effective
         paper = self.paper_motion(motion)
+        static_overlay = self.static_overlay_motion(motion)
         if self.motion_mode == "paper":
             motion = paper
+        elif self.motion_mode == "rotate_static":
+            motion = static_overlay
+        elif self.motion_mode == "static_translate":
+            motion = replace(motion, shape="static_field_gradient", angle=self.static_angle_deg,
+                             frequency=0, clockwise=False, amplitude=0, translation=0, overlay=0,
+                             gains=UNIT_GAINS, ratio=1.0, axis=0)
         self.controller.set_motion(motion, start=start, event=event)
         self.update_mode_display()
 
@@ -915,6 +1012,20 @@ class MicroClusterManualControlGUI(QMainWindow):
             return self.stop_all()
         self.paper_direction = direction
         self.start_motion("paper")
+
+    def set_static_translate(self, angle_deg):
+        self.static_angle_deg = angle_deg
+        if self.motion_mode == "static_translate":
+            self.sync_motion()
+        else:
+            self.start_motion("static_translate")
+
+    def set_static_overlay(self, angle_deg):
+        self.static_overlay_angle_deg = angle_deg
+        if self.motion_mode == "rotate_static":
+            self.sync_motion()
+        else:
+            self.start_motion("rotate_static")
 
     def set_rotate_translate(self, angle_deg):
         if self.motion_mode == "rotate_translate" and self.rotate_translate_angle_deg == angle_deg:
@@ -1053,6 +1164,13 @@ class MicroClusterManualControlGUI(QMainWindow):
 
     def get_recording_motion_text(self):
         """生成写入录像画面的当前运动模式文字。"""
+        if self.motion_mode == "static_translate":
+            return f"纯平动 {self.angle_to_recording_name(self.static_angle_deg)} {AXES[self.static_angle_deg]}"
+        if self.motion_mode == "rotate_static":
+            return (f"旋转＋定向 {self.static_overlay_direction.currentText()} "
+                    f"{self.static_overlay_frequency.value():g} Hz "
+                    f"峰峰 {self.static_overlay_amplitude.value()}  "
+                    f"{AXES[self.static_overlay_angle_deg]} {self.static_overlay_ratio.value()}%")
         if self.motion_mode == "paper":
             direction = "顺时针" if self.paper_direction == "CW" else "逆时针"
             return (f"论文 {self.paper_label} {direction}  {self.paper_frequency.value():g} Hz"
@@ -1129,6 +1247,8 @@ class MicroClusterManualControlGUI(QMainWindow):
         mode_names = {
             "idle": "主机空闲",
             "paper": "论文 " + self.paper_label,
+            "static_translate": "纯平动",
+            "rotate_static": "旋转＋定向",
             "translate": "平动",
             "rotate": self.shape_combo.currentText().split()[0] + "旋转",
             "rotate_translate": self.shape_combo.currentText().split()[0] + "旋转 + 平动",
@@ -1140,6 +1260,11 @@ class MicroClusterManualControlGUI(QMainWindow):
         if self.motion_mode == "paper":
             direction_text = "顺时针" if self.paper_direction == "CW" else "逆时针"
             direction_text += "  CP " + self.paper_ratio_text
+        elif self.motion_mode == "static_translate":
+            direction_text = self.angle_to_recording_name(self.static_angle_deg)
+        elif self.motion_mode == "rotate_static":
+            direction_text = (f"{self.static_overlay_direction.currentText()} · "
+                              f"{AXES[self.static_overlay_angle_deg]} {self.static_overlay_ratio.value()}%")
         elif self.motion_mode == "translate":
             direction_text = self.angle_to_name(self.translation_angle_deg)
         elif self.motion_mode == "rotate":
@@ -1157,6 +1282,10 @@ class MicroClusterManualControlGUI(QMainWindow):
 
         frequency = self.paper_frequency if self.motion_mode == "paper" else self.frequency_spin
         frequency_text = f"{frequency.value():.2f} Hz"
+        if self.motion_mode == "static_translate":
+            frequency_text = "—"
+        elif self.motion_mode == "rotate_static":
+            frequency_text = f"{self.static_overlay_frequency.value():.2f} Hz"
         record_text = "录制中 · CSV 同步" if self.recording else "未开始"
         if self.is_ramp_enabled():
             ramp_text = (

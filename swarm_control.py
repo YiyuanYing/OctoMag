@@ -1,5 +1,6 @@
 """Six-channel command generation and serial timing, independent of Qt."""
 from dataclasses import dataclass, replace
+from functools import lru_cache
 import math
 import threading
 import time
@@ -8,6 +9,7 @@ import numpy as np
 
 import paper_control
 from paper_control import COIL_PAIRS, PAPER_SHAPES
+import static_translation
 
 
 ZERO = (0,) * 6
@@ -45,6 +47,7 @@ ROTATION_MODES = ("rotate", "rotate_translate")
 _PAIR_RESPONSE = (CENTER_MT_PER_A[:3] - CENTER_MT_PER_A[3:]).T
 _XY_COEFF = np.linalg.solve(_PAIR_RESPONSE, np.eye(3)[:, :2])
 _XY_WEIGHTS = (_XY_COEFF / np.linalg.norm(_XY_COEFF, axis=1).max()).tolist()
+_XY_MAGNITUDES = tuple(math.hypot(a, b) for a, b in _XY_WEIGHTS) * 2
 _PAPER_OFFSETS = paper_control.phase_offsets(_XY_WEIGHTS)
 
 # Model-center derivatives dBz/dx and dBz/dy, in T/(m·A), for +1 A
@@ -78,6 +81,7 @@ class Motion:
     period: float = DEFAULT_PERIOD
     shape: str = "xy_bipolar"
     gains: tuple = UNIT_GAINS
+    static_overlay_pct: int = 0
 
     @property
     def steering_pct(self):
@@ -183,7 +187,43 @@ def translation_currents(m):
     return tuple(round(value) for value in currents)
 
 
+@dataclass(frozen=True)
+class StaticOverlayPlan:
+    dc: tuple
+    rotation_peak: int
+    raw_peak: float
+    scale: float
+
+
+@lru_cache(maxsize=128)
+def static_overlay_plan(m):
+    """For each channel the full-cycle peak is |DC| plus the AC magnitude."""
+    ratio = m.static_overlay_pct / 100
+    dc = tuple(value * ratio for value in static_translation.PRESETS[m.angle])
+    rotation_peak = max(0, m.amplitude // 2)
+    raw_peak = max(abs(offset) + rotation_peak * mag
+                   for offset, mag in zip(dc, _XY_MAGNITUDES))
+    scale = min(1.0, m.maximum / raw_peak) if raw_peak else 1.0
+    return StaticOverlayPlan(dc, rotation_peak, raw_peak, scale)
+
+
+def static_overlay_currents(m, phase):
+    if not m.static_overlay_pct:
+        # Preserve the exact circular output, including its balanced quantization.
+        return xy_currents(m, phase)
+    plan = static_overlay_plan(m)
+    x, y = math.cos(phase), math.sin(phase)
+    ac = tuple(plan.rotation_peak * (a*x + b*y) for a, b in _XY_WEIGHTS)
+    ac += tuple(-value for value in ac)
+    return tuple(round((oscillation + offset) * plan.scale)
+                 for oscillation, offset in zip(ac, plan.dc))
+
+
 def target_currents(m, phase):
+    if m.mode == "rotate_static":
+        return static_overlay_currents(m, phase)
+    if m.mode == "static_translate":
+        return static_translation.commands(m.angle, m.maximum)
     if m.mode == "paper":
         if m.shape not in PAPER_SHAPES:
             raise ValueError("Expected paper RMF or HeRMF")
@@ -460,9 +500,10 @@ class Controller:
             currents = tuple(max(-m.maximum, min(m.maximum, round(v * (1 - elapsed / m.ramp_down))))
                              for v in self._ramp_from)
         else:
-            sign = -1 if m.clockwise else 1
-            step = sign * math.tau * m.frequency * (now - self._previous)
-            self._phase = (self._phase + step) % math.tau
+            if m.mode != "static_translate":
+                sign = -1 if m.clockwise else 1
+                step = sign * math.tau * m.frequency * (now - self._previous)
+                self._phase = (self._phase + step) % math.tau
             self._previous = now
             target = target_currents(m, self._phase)
             scale = elapsed / m.ramp_up if elapsed < m.ramp_up else 1.0

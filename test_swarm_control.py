@@ -12,10 +12,12 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import cv2
 import numpy as np
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QPushButton
 from micro_swarm_manual_control_gui import MicroClusterManualControlGUI
+from static_translation import PRESETS
 from swarm_control import (BOARD_RESET, BOOT_OFF, CENTER_MT_PER_A, Motion, STOP_FRAMES, ZERO,
-                           _PAIR_BZ_GRADIENT, encode, limit_step, rotation_vector, target_currents)
+                           _PAIR_BZ_GRADIENT, encode, limit_step, rotation_vector,
+                           static_overlay_plan, target_currents)
 
 
 class FakePort:
@@ -208,6 +210,37 @@ class WaveformTests(unittest.TestCase):
                 self.assertTrue(all(abs(v) <= 18 for v in target_currents(m, i / 10)))
 
 
+class StaticOverlayTests(unittest.TestCase):
+    def test_zero_percent_matches_circular_rotation_and_reaches_99(self):
+        base = Motion(mode="rotate", amplitude=198, maximum=99)
+        overlay = replace(base, mode="rotate_static", angle=90)
+        greatest = 0
+        for degree in range(360):
+            phase = math.radians(degree)
+            result = target_currents(overlay, phase)
+            self.assertEqual(result, target_currents(base, phase))
+            greatest = max(greatest, max(map(abs, result)))
+        self.assertEqual(greatest, 99)
+
+    def test_full_cycle_scaling_preserves_static_and_rotating_components(self):
+        for angle, preset in PRESETS.items():
+            for maximum, amplitude, pct in ((50, 36, 100), (99, 198, 60), (99, 36, 25),
+                                             (50, 0, 100), (0, 36, 100)):
+                motion = Motion(mode="rotate_static", angle=angle, maximum=maximum,
+                                amplitude=amplitude, static_overlay_pct=pct)
+                plan = static_overlay_plan(motion)
+                if angle == 90 and (maximum, amplitude, pct) == (50, 36, 100):
+                    self.assertAlmostEqual(plan.raw_peak, 64, delta=0.001)
+                    self.assertAlmostEqual(plan.scale, 50 / 64, delta=0.00001)
+                midpoint = plan.scale * pct / 100 * np.array(preset)
+                for degree in range(0, 180, 2):
+                    phase = math.radians(degree)
+                    a = np.array(target_currents(motion, phase))
+                    b = np.array(target_currents(motion, phase + math.pi))
+                    self.assertLessEqual(max(np.max(np.abs(a)), np.max(np.abs(b))), maximum)
+                    np.testing.assert_allclose((a + b) / 2, midpoint, atol=0.5)
+
+
 class PaperControlTests(unittest.TestCase):
     def test_paper_rotation_phase_and_bipolar_pairs(self):
         m = Motion(mode="paper", shape="paper_rmf", amplitude=36)
@@ -358,6 +391,72 @@ class InterfaceTests(unittest.TestCase):
         self.assertAlmostEqual(float(frames[1]["cp1_limited"]), 1.25)
         self.assertAlmostEqual(float(frames[1]["cp2_limited"]), 5/6)
         self.assertFalse(any(r["event"] == "gain_change" for r in rows))
+
+    def test_static_translation_buttons_send_fixed_direction_and_stop(self):
+        w = self.w
+        i = w.motion_tabs.count() - 2
+        self.assertEqual(w.motion_tabs.tabText(i - 1), "RMF")
+        self.assertEqual(w.motion_tabs.tabText(i), "纯平动")
+        buttons = {button.text(): button for button in w.motion_tabs.widget(i).findChildren(QPushButton)}
+        self.assertEqual(self.port.frames, [encode(ZERO)])
+        path = self.start_video()
+        for label, preset in (("向右 +X", (-15, 13, 41, -40, -12, 16)),
+                              ("向前 +Y", (27, -21, 27, 2, -46, 2)),
+                              ("向后 −Y", (-2, 46, -2, -27, 21, -27)),
+                              ("向左 −X", (42, 14, -14, 17, -11, -39))):
+            frame = encode(preset)
+            buttons[label].click()
+            self.wait_for(lambda: self.port.frames[-2:] == [frame, frame])
+            w.update_camera_frame()
+        w.max_current_spin.setValue(21)
+        limited = encode((21, 7, -7, 8, -6, -20))
+        self.wait_for(lambda: self.port.frames[-2:] == [limited, limited])
+        buttons["停止"].click()
+        self.assertEqual(w.controller.status()[0], "idle")
+        self.assertEqual(self.port.frames[-STOP_FRAMES:], [encode(ZERO)] * STOP_FRAMES)
+        w.stop_recording()
+        with path.with_suffix(".csv").open(encoding="utf-8-sig") as f:
+            frames = [r for r in csv.DictReader(f) if r["kind"] == "frame"]
+        self.assertEqual([r["direction"] for r in frames], ["+X", "+Y", "-Y", "-X"])
+        self.assertTrue(all(r["mode"] == "static_translate" and r["frequency_hz"] == "0"
+                            for r in frames))
+
+    def test_static_overlay_live_settings_and_recording(self):
+        w = self.w
+        self.assertEqual(w.rotation_amplitude_spin.maximum(), 198)
+        self.assertEqual(w.max_current_spin.maximum(), 99)
+        tab = w.motion_tabs.count() - 1
+        self.assertEqual(w.motion_tabs.tabText(tab), "旋转＋定向")
+        buttons = {button.text(): button for button in w.motion_tabs.widget(tab).findChildren(QPushButton)}
+        path = self.start_video()
+        w.static_overlay_ratio.setValue(100)
+        w.static_overlay_amplitude.setValue(36)
+        buttons["向前 +Y"].click()
+        self.wait_for(lambda: self.port.frames[-1] != encode(ZERO))
+        started = w.controller._start
+        self.assertIn("64.0 → 50.0", w.static_overlay_note.text())
+        w.update_camera_frame()
+        w.static_overlay_direction.setCurrentIndex(1)
+        w.static_overlay_frequency.setValue(3.0)
+        w.static_overlay_amplitude.setValue(44)
+        w.static_overlay_ratio.setValue(0)
+        buttons["向后 −Y"].click()
+        self.assertEqual(w.controller._start, started)
+        w.update_camera_frame()
+        buttons["停止"].click()
+        self.assertEqual(self.port.frames[-STOP_FRAMES:], [encode(ZERO)] * STOP_FRAMES)
+        w.stop_recording()
+        with path.with_suffix(".csv").open(encoding="utf-8-sig") as f:
+            frames = [r for r in csv.DictReader(f) if r["kind"] == "frame"]
+        a, b = frames
+        self.assertEqual(a["static_overlay_direction"], "+Y")
+        self.assertEqual(a["static_overlay_pct"], "100")
+        self.assertAlmostEqual(float(a["full_cycle_scale"]), 50 / 64, delta=0.00001)
+        self.assertEqual(b["static_overlay_direction"], "-Y")
+        self.assertEqual(b["static_overlay_pct"], "0")
+        self.assertEqual(b["direction"], "CW")
+        self.assertEqual(float(b["frequency_hz"]), 3)
+        self.assertEqual(b["amplitude"], "44")
 
     def test_emergency_latches_on_press_and_cannot_restart_by_reconnect(self):
         w = self.w

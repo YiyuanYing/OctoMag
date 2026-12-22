@@ -4,6 +4,9 @@ from datetime import datetime, timedelta
 from queue import Empty, Full, Queue
 import time
 
+from static_translation import AXES
+from swarm_control import static_overlay_plan
+
 
 VIDEO_FPS = 30.0
 COLUMNS = (
@@ -13,6 +16,7 @@ COLUMNS = (
     "ellipse_ratio", "axis_deg", "angle_deg", "translation", "overlay", "pulse_coil",
     "pulse", "maximum", "delta", "ramp_up_s", "ramp_down_s", "target_hz", "write_hz",
     "a0", "a1", "a2", "a3", "a4", "a5", "error", "rotation_drive", "text_overlay",
+    "static_overlay_pct", "static_overlay_direction", "full_cycle_scale",
 )
 
 
@@ -57,17 +61,26 @@ class RecordingLog:
             output = "error" if error else ("serial" if connected else "preview")
             kind = event if event in ("frame", "command", "preview") else "operation"
             wall = self._wall + timedelta(seconds=elapsed)
+            direction = "CW" if m.clockwise else "CCW"
+            if m.mode == "static_translate":
+                direction = AXES[m.angle]
+            static_overlay = ("", "", "")
+            if m.mode == "rotate_static":
+                static_overlay = (m.static_overlay_pct, AXES[m.angle],
+                                  static_overlay_plan(m).scale)
             self._csv.writerow((
                 kind, event, frame, f"{frame / VIDEO_FPS:.6f}" if frame >= 0 else "",
                 f"{elapsed:.6f}", wall.isoformat(timespec="milliseconds"), output,
-                m.mode, m.shape, "CW" if m.clockwise else "CCW", m.frequency, m.amplitude, 0,  # legacy bias column
+                m.mode, m.shape, direction, m.frequency, m.amplitude, 0,  # legacy bias column
                 *m.gains, *m.effective_gains(), m.ratio, m.axis, m.angle, m.translation,
                 m.overlay, m.coil, m.pulse, m.maximum, m.delta, m.ramp_up, m.ramp_down,
                 round(1 / m.period, 3), round(rate, 2),
                 *(("",) * 6 if error else values), error or "",
                 "paper_cp" if m.mode == "paper" else
+                "xy_bipolar_static" if m.mode == "rotate_static" else
                 "xy_bipolar" if m.mode in ("rotate", "rotate_translate") else "",
                 int(text_overlay) if text_overlay is not None else "",
+                *static_overlay,
             ))
         self._file.flush()
         if self._overflow:
