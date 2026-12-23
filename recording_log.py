@@ -5,7 +5,7 @@ from queue import Empty, Full, Queue
 import time
 
 from static_translation import AXES
-from swarm_control import static_overlay_plan
+from swarm_control import static_overlay_plan, z_scale
 
 
 VIDEO_FPS = 30.0
@@ -17,6 +17,7 @@ COLUMNS = (
     "pulse", "maximum", "delta", "ramp_up_s", "ramp_down_s", "target_hz", "write_hz",
     "a0", "a1", "a2", "a3", "a4", "a5", "error", "rotation_drive", "text_overlay",
     "static_overlay_pct", "static_overlay_direction", "full_cycle_scale",
+    "z_enabled", "z_direction", "z_pct", "z_scale",
 )
 
 
@@ -65,6 +66,10 @@ class RecordingLog:
             if m.mode == "static_translate":
                 direction = AXES[m.angle]
             static_overlay = ("", "", "")
+            z_fields = ("", "", "", "")
+            if m.mode in ("rotate", "paper"):
+                z_fields = (int(m.z.enabled), "+Z" if m.z.upward else "-Z",
+                            m.z.percent, z_scale(m))
             if m.mode == "rotate_static":
                 static_overlay = (m.static_overlay_pct, AXES[m.angle],
                                   static_overlay_plan(m).scale)
@@ -80,7 +85,7 @@ class RecordingLog:
                 "xy_bipolar_static" if m.mode == "rotate_static" else
                 "xy_bipolar" if m.mode in ("rotate", "rotate_translate") else "",
                 int(text_overlay) if text_overlay is not None else "",
-                *static_overlay,
+                *static_overlay, *z_fields,
             ))
         self._file.flush()
         if self._overflow:

@@ -62,6 +62,23 @@ _TRANSLATION_BIAS /= np.linalg.norm(_TRANSLATION_BIAS)
 
 
 @dataclass(frozen=True)
+class ZCompensation:
+    enabled: bool = True
+    upward: bool = True
+    percent: int = 0
+
+    @property
+    def signed_pct(self):
+        pct = min(99, max(0, self.percent)) if self.enabled else 0
+        return pct if self.upward else -pct
+
+    def offset(self, v):
+        # Keep both members bipolar even at small integer amplitudes.
+        bound = max(0, abs(v) - 1)
+        return max(-bound, min(bound, round(v * self.signed_pct / 100)))
+
+
+@dataclass(frozen=True)
 class Motion:
     mode: str = "idle"
     frequency: float = 1.0
@@ -82,6 +99,7 @@ class Motion:
     shape: str = "xy_bipolar"
     gains: tuple = UNIT_GAINS
     static_overlay_pct: int = 0
+    z: ZCompensation = ZCompensation()
 
     @property
     def steering_pct(self):
@@ -219,6 +237,34 @@ def static_overlay_currents(m, phase):
                  for oscillation, offset in zip(ac, plan.dc))
 
 
+@lru_cache(maxsize=128)
+def z_scale(m):
+    """One factor per revolution, applied after the original CP limits."""
+    if m.mode not in ("rotate", "paper") or not m.z.signed_pct:
+        return 1.0
+    peak = round(m.peak * max(m.effective_gains()))
+    if not peak:
+        return 1.0
+    # Find the largest integer v for which both |v ± d| fit, including rounding.
+    limit = max(0, min(peak, m.maximum))
+    while limit and limit + abs(m.z.offset(limit)) > m.maximum:
+        limit -= 1
+    return limit / peak
+
+
+def apply_z(m, currents):
+    if m.mode not in ("rotate", "paper") or not m.z.signed_pct:
+        return currents
+    scale = z_scale(m)
+    # Always reference a0/a1/a2, including CP3 whose label lists a4 first.
+    result = [0] * 6
+    for i in range(3):
+        v = round(currents[i] * scale)
+        d = m.z.offset(v)
+        result[i], result[i + 3] = v + d, -v + d
+    return tuple(result)
+
+
 def target_currents(m, phase):
     if m.mode == "rotate_static":
         return static_overlay_currents(m, phase)
@@ -227,11 +273,12 @@ def target_currents(m, phase):
     if m.mode == "paper":
         if m.shape not in PAPER_SHAPES:
             raise ValueError("Expected paper RMF or HeRMF")
-        return paper_control.currents(phase, _PAPER_OFFSETS, m.peak, m.effective_gains())
+        ac = paper_control.currents(phase, _PAPER_OFFSETS, m.peak, m.effective_gains())
+        return apply_z(m, ac)
     if m.mode == "pulse":
         return tuple(min(m.pulse, m.maximum) if i == m.coil else 0 for i in range(6))
     if m.mode in ROTATION_MODES:
-        return xy_currents(m, phase)
+        return apply_z(m, xy_currents(m, phase))
     if m.mode == "translate":
         return translation_currents(m)
     return ZERO
@@ -415,6 +462,8 @@ class Controller:
                 event = "shape_change"
             elif self._motion.gains != m.gains and event == "settings":
                 event = "gain_change"
+            elif self._motion.z != m.z and event == "settings":
+                event = "z_change"
             self._motion = m
             self._event("start" if start else event)
 

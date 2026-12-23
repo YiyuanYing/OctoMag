@@ -17,7 +17,7 @@ from micro_swarm_manual_control_gui import MicroClusterManualControlGUI
 from static_translation import PRESETS
 from swarm_control import (BOARD_RESET, BOOT_OFF, CENTER_MT_PER_A, Motion, STOP_FRAMES, ZERO,
                            _PAIR_BZ_GRADIENT, encode, limit_step, rotation_vector,
-                           static_overlay_plan, target_currents)
+                           static_overlay_plan, target_currents, ZCompensation, z_scale)
 
 
 class FakePort:
@@ -293,6 +293,56 @@ class PaperControlTests(unittest.TestCase):
                 previous = cmd
 
 
+class ZCompensationTests(unittest.TestCase):
+    def test_z_pair_orientation_and_original_waveforms(self):
+        for mode, shape in (("rotate", "xy_bipolar"), ("rotate", "ellipse"),
+                            ("rotate", "HeRMF"), ("paper", "paper_rmf"),
+                            ("paper", "paper_hermf")):
+            gains = (1, 1.3, 0.7) if "hermf" in shape.lower() else (1, 1, 1)
+            base = Motion(mode=mode, shape=shape, amplitude=80, maximum=99,
+                          ratio=0.6, axis=40, gains=gains)
+            up = replace(base, z=ZCompensation(percent=20))
+            down = replace(base, z=replace(up.z, upward=False))
+            off = replace(base, z=replace(up.z, enabled=False))
+            self.assertEqual(z_scale(up), 1)
+            for angle in range(0, 360, 5):
+                phase = math.radians(angle)
+                original = target_currents(base, phase)
+                self.assertEqual(target_currents(off, phase), original)
+                a, b = target_currents(up, phase), target_currents(down, phase)
+                for i, v in enumerate(original[:3]):
+                    d = round(v * 0.2)
+                    self.assertEqual((a[i], a[i+3]), (v+d, -v+d))
+                    self.assertEqual((b[i], b[i+3]), (v-d, -v-d))
+
+    def test_full_cycle_z_headroom_and_reversal(self):
+        for mode, shape in (("rotate", "xy_bipolar"), ("rotate", "HeRMF"),
+                            ("paper", "paper_hermf")):
+            for maximum in (0, 1, 17, 50, 99):
+                m = Motion(mode=mode, shape=shape, amplitude=198, maximum=maximum,
+                           gains=(2, 0.8, 0), z=ZCompensation(percent=99))
+                off = replace(m, z=ZCompensation())
+                scale = z_scale(m)
+                if maximum > 1:
+                    self.assertLess(scale, 1)
+                for angle in range(180):
+                    phase = math.radians(angle)
+                    ac = target_currents(off, phase)
+                    out = target_currents(m, phase)
+                    self.assertLessEqual(max(map(abs, out)), maximum)
+                    for i in range(3):
+                        self.assertEqual(out[i]-out[i+3], 2*round(ac[i]*scale))
+                        self.assertTrue(out[i]*out[i+3] < 0 or out[i] == out[i+3] == 0)
+
+    def test_z_isolated_from_other_modes(self):
+        for mode in ("idle", "pulse", "translate", "static_translate", "rotate_static",
+                     "rotate_translate", "ramp_stop"):
+            base = Motion(mode=mode, static_overlay_pct=50, overlay=25)
+            m = replace(base, z=ZCompensation(percent=55))
+            self.assertEqual(z_scale(m), 1)
+            self.assertEqual(target_currents(m, 0.5), target_currents(base, 0.5))
+
+
 class InterfaceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -334,6 +384,49 @@ class InterfaceTests(unittest.TestCase):
         w.disconnect_serial()
         self.assertEqual(self.port.frames[-1], zero)
         self.assertTrue(all(len(frame) == 43 for frame in self.port.frames))
+
+    def test_live_z_settings_log_and_stop(self):
+        w = self.w
+        path = self.start_video()
+        for controls, start in ((w.rotation_z, w.set_rotate), (w.paper_z, w.set_paper)):
+            self.assertEqual(controls.settings(), ZCompensation(percent=5))
+            start("CW")
+            start_time = w.controller._start
+            controls.percent.setValue(25)
+            self.assertEqual(w.controller._motion.z.signed_pct, 25)
+            w.update_camera_frame()
+            controls.direction.setCurrentIndex(1)
+            self.assertEqual(w.controller._motion.z.signed_pct, -25)
+            self.assertIn("Z -25%", w.get_recording_motion_text())
+            w.update_camera_frame()
+            controls.enable.click()
+            self.assertEqual(w.controller._motion.z.signed_pct, 0)
+            w.update_camera_frame()
+            controls.enable.click()
+            self.assertEqual(w.controller._motion.z.signed_pct, -25)
+            self.assertEqual(w.controller._start, start_time)
+            self.wait_for(lambda: self.port.frames[-1] != encode(ZERO))
+            w.stop_all()
+            self.assertEqual(self.port.frames[-STOP_FRAMES:], [encode(ZERO)] * STOP_FRAMES)
+        w.set_rotate("CCW")
+        before = w.controller._motion
+        w.paper_z.percent.setValue(15)
+        self.assertEqual(w.controller._motion, before)
+        w.emergency_stop()
+        count = len(self.port.frames)
+        w.rotation_z.percent.setValue(40)
+        w.set_paper("CCW")
+        self.assertTrue(w.controller.latched)
+        self.assertEqual(len(self.port.frames), count)
+        self.assertEqual(self.port.frames[-STOP_FRAMES:], [encode(ZERO)] * STOP_FRAMES)
+        w.stop_recording()
+        with path.with_suffix(".csv").open(encoding="utf-8-sig") as f:
+            rows = list(csv.DictReader(f))
+        frames = [r for r in rows if r["kind"] == "frame"]
+        self.assertEqual([(r["z_enabled"], r["z_direction"], r["z_pct"]) for r in frames],
+                         [("1", "+Z", "25"), ("1", "-Z", "25"), ("0", "-Z", "25")] * 2)
+        self.assertEqual(sum(r["event"] == "z_change" for r in rows), 8)
+        self.assertTrue(all(r["z_scale"] == "1.0" for r in frames))
 
     def test_paper_tab_isolated_live_switch_and_interlock(self):
         w = self.w

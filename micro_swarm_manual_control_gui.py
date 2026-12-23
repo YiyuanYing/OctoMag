@@ -37,6 +37,7 @@ from recording_log import RecordingLog, VIDEO_FPS
 from swarm_control import (
     BAUD_RATE, CMD_MAX, COIL_PAIRS, DEFAULT_LIMIT, DEFAULT_PERIOD, FRAME_BYTES,
     MAX_DELTA, ROTATION_MODES, UNIT_GAINS, Controller, Motion, encode, static_overlay_plan,
+    ZCompensation, z_scale,
 )
 
 
@@ -58,6 +59,39 @@ def fit_recording_frame(frame):
     dx, dy = target_width - size[0], target_height - size[1]
     return cv2.copyMakeBorder(resized, dy // 2, dy - dy // 2,
                               dx // 2, dx - dx // 2, cv2.BORDER_CONSTANT)
+
+
+class ZControls(QWidget):
+    """Page-local settings. Only the active rotation page feeds the writer."""
+
+    def __init__(self):
+        super().__init__()
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.enable = QCheckBox("Z 轴减重补偿")
+        self.enable.setChecked(True)
+        self.direction = QComboBox()
+        self.direction.addItem("向上 +Z", True)
+        self.direction.addItem("向下 −Z", False)
+        self.percent = QSpinBox()
+        self.percent.setRange(0, 99)
+        self.percent.setSuffix(" %")
+        self.percent.setValue(5)
+        self.percent.setKeyboardTracking(False)
+        for control in (self.enable, self.direction, self.percent):
+            row.addWidget(control)
+        self.setToolTip("模型方向需实测。百分比表示线圈对内调幅，不能直接换算成抵消的重量。"
+                        "0% 或关闭恢复原波形。运行中可调整，输入数字后按回车生效。")
+        self.enable.toggled.connect(self.direction.setEnabled)
+        self.enable.toggled.connect(self.percent.setEnabled)
+
+    def settings(self):
+        return ZCompensation(self.enable.isChecked(), self.direction.currentData(),
+                             self.percent.value())
+
+    def summary(self):
+        z = self.settings()
+        return f"Z {z.signed_pct:+d}%" if z.enabled else "Z 关"
 
 
 class MicroClusterManualControlGUI(QMainWindow):
@@ -107,6 +141,9 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.shape_combo.currentIndexChanged.connect(self.sync_motion)
         self.shape_combo.currentIndexChanged.connect(self.log_shape_change)
         self.static_overlay_direction.currentIndexChanged.connect(self.sync_motion)
+        for controls in (self.rotation_z, self.paper_z):
+            controls.enable.toggled.connect(self.sync_motion)
+            controls.direction.currentIndexChanged.connect(self.sync_motion)
         self.sync_motion()
         self.monitor_timer = QTimer(self)
         self.monitor_timer.timeout.connect(self.refresh_output)
@@ -392,7 +429,9 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.xy_note = QLabel()
         self.xy_note.setWordWrap(True)
         self.xy_note.setMinimumWidth(260)
-        layout.addWidget(self.xy_note, 8, 0, 1, 3)
+        self.rotation_z = ZControls()
+        layout.addWidget(self.rotation_z, 8, 0, 1, 3)
+        layout.addWidget(self.xy_note, 9, 0, 1, 3)
 
         return group
 
@@ -448,10 +487,12 @@ class MicroClusterManualControlGUI(QMainWindow):
         self.paper_note = QLabel()
         self.paper_note.setWordWrap(True)
         self.paper_note.setMinimumWidth(270)
-        layout.addWidget(self.paper_note, 7, 0, 1, 3)
+        self.paper_z = ZControls()
+        layout.addWidget(self.paper_z, 7, 0, 1, 3)
+        layout.addWidget(self.paper_note, 8, 0, 1, 3)
         hint = QLabel("CP 数值为比例，非安培。牵引方向取决于位置。\n上限和每帧变化沿用“旋转”页。")
         hint.setWordWrap(True)
-        layout.addWidget(hint, 8, 0, 1, 3)
+        layout.addWidget(hint, 9, 0, 1, 3)
         return group
 
     def add_motion_direction_buttons(self, layout, select_direction):
@@ -756,6 +797,8 @@ class MicroClusterManualControlGUI(QMainWindow):
                         prefix = f"#{self.video_log.frame_index}  "
                         if error:
                             prefix += "串口故障  "
+                        elif z_scale(motion) < 1:
+                            prefix += "限幅  "
                         elif motion.mode == "paper" or (motion.mode in ROTATION_MODES and motion.shape == "HeRMF"):
                             if motion.effective_gains() != motion.gains:
                                 prefix += "限幅  "
@@ -879,9 +922,11 @@ class MicroClusterManualControlGUI(QMainWindow):
             clockwise=self.paper_direction == "CW", overlay=0, translation=0,
             maximum=common.maximum, delta=common.delta, period=common.period,
             ramp_up=common.ramp_up, ramp_down=common.ramp_down,
+            z=self.paper_z.settings(),
         )
         effective = m.effective_gains()
-        peaks = tuple(m.peak * g for g in effective)
+        scale = z_scale(m)
+        peaks = tuple(m.peak * g * scale for g in effective)
         samples = 1 / (m.frequency * m.period)
         self.paper_label = "RMF 纯旋转" if equal else "HeRMF 旋转 + 梯度"
         self.paper_ratio_text = "/".join(f"{r:g}" for r in ratios)
@@ -889,12 +934,14 @@ class MicroClusterManualControlGUI(QMainWindow):
         if not max(peaks):
             note += "有效峰值为 0"
         else:
-            note += ("同比缩放后" if effective != m.gains else "目标") + "峰值 "
+            note += ("同比缩放后" if effective != m.gains or scale < 1 else "目标") + "旋转峰值 "
             note += " / ".join(f"{v:.1f}" for v in peaks)
+            if scale < 1:
+                note += f" · Z 缩放 {scale:.1%}"
             if samples <= 2:
                 note += "\n采样混叠，旋转方向无法保证"
             else:
-                step = 2 * max(peaks) * math.sin(math.pi / samples)
+                step = 2 * max(peaks) * (1 + abs(m.z.signed_pct) / 100) * math.sin(math.pi / samples)
                 note += f"\n理论最大帧差 {step:.2f} / 上限 {m.delta}"
                 if step > m.delta:
                     note += " · 可能限速"
@@ -947,12 +994,20 @@ class MicroClusterManualControlGUI(QMainWindow):
             delta=self.max_delta_spin.value(), period=self.rate_combo.currentData(),
             ramp_up=self.ramp_start_time_spin.value() if smooth else 0.0,
             ramp_down=self.ramp_stop_time_spin.value() if smooth else 0.0,
+            z=self.rotation_z.settings() if self.motion_mode == "rotate" else ZCompensation(),
         )
         effective = motion.effective_gains()
         peak = round(motion.peak * max(effective))
         peak += round(peak * (motion.steering_pct / 100))
+        preview = (motion if motion.mode == "rotate_translate" else
+                   replace(motion, mode="rotate", z=self.rotation_z.settings()))
+        scale = z_scale(preview)
+        peak = round(peak * scale)
+        peak += abs(preview.z.offset(peak))
         samples = 1 / (motion.frequency * motion.period)
         note = f"双极上限 ±{peak} · 约 {samples:.1f} 帧/圈"
+        if scale < 1:
+            note += f" · Z 缩放 {scale:.1%}"
         if not peak:
             note += "\n有效峰值为 0"
         elif samples <= 2:
@@ -1177,7 +1232,7 @@ class MicroClusterManualControlGUI(QMainWindow):
         if self.motion_mode == "paper":
             direction = "顺时针" if self.paper_direction == "CW" else "逆时针"
             return (f"论文 {self.paper_label} {direction}  {self.paper_frequency.value():g} Hz"
-                    f"  CP {self.paper_ratio_text}")
+                    f"  CP {self.paper_ratio_text}  {self.paper_z.summary()}")
         if self.motion_mode == "translate":
             return f"{self.angle_to_recording_name(self.translation_angle_deg)}平动"
         if self.motion_mode in ROTATION_MODES:
@@ -1186,6 +1241,8 @@ class MicroClusterManualControlGUI(QMainWindow):
             text = f"XY双极{shape}{direction}  {self.frequency_spin.value():g} Hz{self.rotation_detail()}"
             if self.motion_mode == "rotate_translate":
                 text += f" + {self.angle_to_recording_name(self.rotate_translate_angle_deg)} {self.move_overlay_spin.value()}%"
+            else:
+                text += "  " + self.rotation_z.summary()
             return text
         if self.motion_mode == "pulse":
             return f"a{self.pulse_coil_index} 点动"
@@ -1298,6 +1355,10 @@ class MicroClusterManualControlGUI(QMainWindow):
         else:
             ramp_text = "关闭"
 
+        if self.motion_mode == "rotate":
+            mode_text += " · " + self.rotation_z.summary()
+        elif self.motion_mode == "paper":
+            mode_text += " · " + self.paper_z.summary()
         self.mode_status_label.setText(f"当前模式：{mode_text}")
         self.direction_status_label.setText(f"方向：{direction_text}")
         self.frequency_status_label.setText(f"频率：{frequency_text}")
